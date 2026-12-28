@@ -33,11 +33,11 @@ void ReceiveRoomEvent_ItemEffect(union MultiSioData *recv, u8 i);
 #include "game/sa2/multiplayer/online_menu.h"
 static void ReceiveRoomEvent_StoryReady(union MultiSioData *recv, u8 i)
 {
-    OnlineStory_RemoteReady(i, recv->pat0.unkF);
+    OnlineStory_RemoteReady(i);
 }
 static void ReceiveRoomEvent_StoryStart(union MultiSioData *recv, u8 i)
 {
-    OnlineStory_StartRemote(i, recv->pat0.unkF);
+    OnlineStory_StartRemote(i);
 }
 static void ReceiveRoomEvent_StoryBossHit(union MultiSioData *recv, u8 i)
 {

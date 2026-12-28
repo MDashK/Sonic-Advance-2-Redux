@@ -909,9 +909,6 @@ s16 LoadSaveGame(void) { return TryLoadLatestSaveGame(); }
 
 bool32 WriteSaveGame(void)
 {
-#if PORT_HAS_OPTIONS
-    Port_SaveShadowProgress();
-#endif
     if (!HasChangesToSave() && gLoadedSaveGame->id) {
         return TRUE;
     } else {
@@ -923,19 +920,12 @@ s16 NewSaveGame(void)
 {
 #if PORT_HAS_OPTIONS
     Port_ResetShadowTimes();
-    Port_ResetShadowProgress(FALSE);
 #endif
     return CreateAndTryWriteNewSaveGame();
 }
 
 // Initialise a completed game state
-void LoadCompletedSaveGame(void)
-{
-    GenerateCompletedSaveGame(gLoadedSaveGame);
-#if PORT_HAS_OPTIONS
-    Port_ResetShadowProgress(TRUE);
-#endif
-}
+void LoadCompletedSaveGame(void) { GenerateCompletedSaveGame(gLoadedSaveGame); }
 
 // End of exported functions
 

@@ -1324,23 +1324,19 @@ static void Task_SelectionCompleteFadeOutAndExit(void)
         }
 
         // Only 1 zone available
-        if (STORY_UNLOCKED_LEVELS(gSelectedCharacter) <= LEVEL_INDEX(ZONE_1, ACT_BOSS)) {
+        if (LOADED_SAVE->unlockedLevels[gSelectedCharacter] <= LEVEL_INDEX(ZONE_1, ACT_BOSS)) {
             gCurrentLevel = LEVEL_INDEX(ZONE_1, ACT_1);
             GameStageStart();
             return;
         }
 
-#if PORT_HAS_OPTIONS
-        if (LOADED_SAVE->extraZoneStatus == 1 && gSelectedCharacter == CHARACTER_SONIC && !Port_PlayingShadow()) {
-#else
         if (LOADED_SAVE->extraZoneStatus == 1 && gSelectedCharacter == CHARACTER_SONIC) {
-#endif
-            CreateCourseSelectionScreen(LEVEL_INDEX(ZONE_1, ACT_1), STORY_UNLOCKED_LEVELS(gSelectedCharacter),
+            CreateCourseSelectionScreen(LEVEL_INDEX(ZONE_1, ACT_1), LOADED_SAVE->unlockedLevels[gSelectedCharacter],
                                         CUT_SCENE_UNLOCK_TRUE_AREA_53);
             return;
         }
 
-        CreateCourseSelectionScreen(LEVEL_INDEX(ZONE_1, ACT_1), STORY_UNLOCKED_LEVELS(gSelectedCharacter),
+        CreateCourseSelectionScreen(LEVEL_INDEX(ZONE_1, ACT_1), LOADED_SAVE->unlockedLevels[gSelectedCharacter],
                                     COURSE_SELECT_CUT_SCENE_NONE);
         return;
     }
