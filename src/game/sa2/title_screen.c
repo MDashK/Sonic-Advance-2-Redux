@@ -1178,14 +1178,28 @@ static void Task_StartPressedTransitionAnim(void)
 
     // Start showing the next menu items after 1/6 of a second (10 frames)
     if (titleScreen->animFrame == 10) {
+#if PORT_HAS_OPTIONS && !PORT_HAS_ONLINE
+        CreateMenuItemTransition(&titleScreen->menuItems[MENU_ITEM_GAME_START], TRANSITION_IN);
+        CreateMenuItemTransition(&titleScreen->menuItems[MENU_ITEM_TIME_ATTACK], TRANSITION_IN);
+        CreateMenuItemTransition(&titleScreen->menuItems[MENU_ITEM_OPTIONS], TRANSITION_IN);
+        if (TITLE_CHAO_GARDEN_SHOWN)
+            CreateMenuItemTransition(&titleScreen->menuItems[MENU_ITEM_TINY_CHAO_GARDEN], TRANSITION_IN);
+#else
         CreateMenuItemTransition(&titleScreen->menuItems[PlayModeMenuIndex(MENU_ITEM_SINGLE_PLAYER)], TRANSITION_IN);
         CreateMenuItemTransition(&titleScreen->menuItems[PlayModeMenuIndex(MENU_ITEM_MULTI_PLAYER)], TRANSITION_IN);
+#endif
     }
 
     if (titleScreen->animFrame > 16) {
         titleScreen->animFrame = 0;
+#if PORT_HAS_OPTIONS && !PORT_HAS_ONLINE
+        // no multiplayer, so there is no play mode to choose
+        titleScreen->menuCursor = SinglePlayerMenuIndex(MENU_ITEM_GAME_START);
+        gCurTask->main = Task_SinglePlayerMenuMain;
+#else
         titleScreen->menuCursor = PlayModeMenuIndex(MENU_ITEM_SINGLE_PLAYER);
         gCurTask->main = Task_PlayModeMenuMain;
+#endif
     }
 
     ShowGameLogo(titleScreen);
@@ -1392,7 +1406,12 @@ static void Task_SinglePlayerMenuMain(void)
     if (gPressedKeys & B_BUTTON) {
         titleScreen->menuCursor = PlayModeMenuIndex(MENU_ITEM_SINGLE_PLAYER);
         m4aSongNumStart(SE_RETURN);
+#if PORT_HAS_OPTIONS && !PORT_HAS_ONLINE
+        titleScreen->startScreenTimer = 0;
+        gCurTask->main = Task_PressStartMenuMain;
+#else
         gCurTask->main = Task_PlayModeMenuMain;
+#endif
         return;
     }
 
@@ -2031,7 +2050,11 @@ void CreateTitleScreenAtPlayModeMenu(void)
     Task *t;
     REG_SIOCNT |= SIO_INTR_ENABLE;
 
+#if PORT_HAS_OPTIONS && !PORT_HAS_ONLINE
+    t = TaskCreate(Task_JumpToSinglePlayerMenu, sizeof(TitleScreen), 0x1000, 0, 0);
+#else
     t = TaskCreate(Task_JumpToPlayModeMenu, sizeof(TitleScreen), 0x1000, 0, 0);
+#endif
     CreateTitleScreenWithoutIntro(TASK_DATA(t));
 }
 

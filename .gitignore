@@ -535,3 +535,9 @@ redux_src_test.zip
 !/tools/aif2pcm/aif2pcm.exe
 !/tools/mid2agb/mid2agb.exe
 !/tools/gbafix/gbafix.exe
+
+# PS Vita port
+*.vpk
+/vita/_testes/
+/5981a8a/
+__pycache__/

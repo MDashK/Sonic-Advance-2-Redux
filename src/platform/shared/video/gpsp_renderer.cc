@@ -39,17 +39,51 @@ extern "C" {
 #include "platform/shared/video/gpsp_renderer.h"
 
 extern "C" int gPortMirrorNow;
-extern "C" int gPortImgBgNow;
+extern "C" int gPortImgBgNow; // bit per BG: draw the full-colour widescreen picture instead of the tiles
 // Set while the Tiny Chao Garden runs: it lays its 240x160 screen out over the wide screen itself and
-// gives the palette index of each background pixel (-1: transparent)
-extern "C" int (*gPortTcgBgPix)(unsigned layer, int x, int y);
-int (*gPortTcgBgPix)(unsigned layer, int x, int y) = NULL; // bit per BG: draw the full-colour widescreen picture instead of the tiles
+// gives the palette indexes of a line of a background, from x0 to x1 - 1 (0: transparent)
+extern "C" void (*gPortTcgBgLine)(unsigned layer, int y, int x0, int x1, u8 *out);
+#ifndef GPSP_BAND
+void (*gPortTcgBgLine)(unsigned layer, int y, int x0, int x1, u8 *out) = NULL;
+#endif
 #include "platform/port_chaobg.h"
 #include "platform/port_chaotxt.h"
 extern "C" unsigned char gPortFullWideMap;
 extern "C" short gPortSprNowX; // != 0: the screen is re-centred and its 512-wide maps are real // bit per BG: draw the widescreen title sky image instead of the tiles
 #include "platform/port_title_bg.h"
 
+#ifdef __vita__
+// The PS Vita paints on three cores. The frame is first run line by line without painting, which leaves a copy of the
+// registers and of the palette for every line (the game changes them between lines). Then every core takes lines and paints
+// them. This file is compiled once per core (gpsp_band1.cc, gpsp_band2.cc), so that each has its own registers, palette and
+// work variables without slowing the inner loops down. Every function here must be static: the linker merges templates that
+// are not, and then all the threads would work on the registers of one of them (the Makefile checks this).
+#define GPSP_THREADS 1
+#define GPSP_LINE_REGS ((REG_OFFSET_BLDY + 2 + 7) & ~7)
+
+typedef struct {
+    u8 regs[GPSP_LINE_REGS] __attribute__((aligned(8)));
+    s32 affineX[2], affineY[2];
+    s32 palette; // index into gpspPalettes
+} GpspLine;
+
+extern GpspLine gpspLines[DISPLAY_HEIGHT];
+extern u16 gpspPalettes[DISPLAY_HEIGHT][PLTT_SIZE / sizeof(u16)];
+
+extern "C" int Vita_PaintThreads(void);
+extern "C" void Vita_PaintLines(void (*const paint[3])(int from, int to), int lines);
+extern "C" void gpsp_paint_band1(int from, int to);
+extern "C" void gpsp_paint_band2(int from, int to);
+
+#ifdef GPSP_BAND
+static u8 sBandRegs[GPSP_LINE_REGS] __attribute__((aligned(8)));
+static u16 sBandPltt[PLTT_SIZE / sizeof(u16)] __attribute__((aligned(8)));
+#define REG_BASE sBandRegs
+#define PLTT     sBandPltt
+#endif
+#else
+#define GPSP_THREADS 0
+#endif
 
 // Port: nearest background palette entry (1..127, not the transparent slot of each bank) for an RGB555 colour
 static unsigned char port_chao_nearest(unsigned short c)
@@ -119,7 +153,11 @@ extern "C" int gPortSceneFar; // far layer scroll, quarter pixels
 
 #define convert_palette(value) (value & 0x7FFF)
 
+#ifdef GPSP_BAND
+extern u16 *gba_screen_pixels;
+#else
 u16 *gba_screen_pixels = NULL;
+#endif
 
 #if ENABLE_VRAM_VIEW
 uint8_t vram_pal_id_buffer[(VRAM_VIEW_WIDTH / TILE_WIDTH) * (VRAM_VIEW_HEIGHT / TILE_WIDTH)];
@@ -222,8 +260,8 @@ typedef enum {
     PIXCOPY // Special mode used for sprites, to allow for obj-window drawing
 } rendtype;
 
-s32 affine_reference_x[2];
-s32 affine_reference_y[2];
+static s32 affine_reference_x[2];
+static s32 affine_reference_y[2];
 
 static inline s32 signext28(u32 value)
 {
@@ -747,13 +785,16 @@ static void render_scanline_text(u32 layer, u32 start, u32 end, void *scanline, 
     const u32 mosamount = read_ioreg(REG_ADDR_MOSAIC) & 0xFF;
     bool has_mosaic = (bg_control & 0x40) && (mosamount != 0);
 
-    if (gPortTcgBgPix != NULL) {
+    if (gPortTcgBgLine != NULL) {
         stype *d = (stype *)scanline + start;
-        int y = (int)read_ioreg(REG_ADDR_VCOUNT);
         u32 bg_comb = color_flags(5), px_comb = color_flags(layer);
+        u8 line[DISPLAY_WIDTH];
+        if (start >= end)
+            return;
+        gPortTcgBgLine(layer, (int)read_ioreg(REG_ADDR_VCOUNT), (int)start, (int)end, line);
         for (u32 x = start; x < end; x++, d++) {
-            int pv = gPortTcgBgPix(layer, (int)x, y);
-            if (pv > 0) {
+            int pv = line[x - start];
+            if (pv) {
                 if (rdtype == FULLCOLOR)
                     *d = paltbl[pv];
                 else if (rdtype == INDXCOLOR)
@@ -1178,9 +1219,16 @@ static const u8 obj_dim_table[3][4][2] = { { { 8, 8 }, { 16, 16 }, { 32, 32 }, {
                                            { { 16, 8 }, { 32, 8 }, { 32, 16 }, { 64, 32 } },
                                            { { 8, 16 }, { 8, 32 }, { 16, 32 }, { 32, 64 } } };
 
-static u8 obj_priority_list[5][DISPLAY_HEIGHT][128];
-static u8 obj_priority_count[5][DISPLAY_HEIGHT];
-static u8 obj_alpha_count[DISPLAY_HEIGHT];
+// filled in once per frame by order_obj()
+#ifdef GPSP_BAND
+extern u8 obj_priority_list[5][DISPLAY_HEIGHT][128];
+extern u8 obj_priority_count[5][DISPLAY_HEIGHT];
+extern u8 obj_alpha_count[DISPLAY_HEIGHT];
+#else
+u8 obj_priority_list[5][DISPLAY_HEIGHT][128];
+u8 obj_priority_count[5][DISPLAY_HEIGHT];
+u8 obj_alpha_count[DISPLAY_HEIGHT];
+#endif
 
 typedef struct {
     s32 obj_x, obj_y;
@@ -1659,7 +1707,7 @@ static void render_shadow_line(u32 start, u32 end, stype *scanline, s32 vcount)
     }
 }
 
-template <typename stype, rendtype rdtype> void render_scanline_objs(u32 priority, u32 start, u32 end, void *raw_ptr, const u16 *palptr)
+template <typename stype, rendtype rdtype> static void render_scanline_objs(u32 priority, u32 start, u32 end, void *raw_ptr, const u16 *palptr)
 {
     stype *scanline = (stype *)raw_ptr;
     s32 vcount = read_ioreg(REG_ADDR_VCOUNT);
@@ -1757,7 +1805,7 @@ template <typename stype, rendtype rdtype> void render_scanline_objs(u32 priorit
         render_shadow_line<stype, rdtype>(start, end, scanline, vcount);
 }
 
-int sprite_limit = 0;
+static int sprite_limit = 0;
 
 // Goes through the object list in the OAM (from #127 to #0) and adds objects
 // into a sorted list by priority for the current row.
@@ -1876,8 +1924,8 @@ static void order_obj(u32 video_mode)
     }
 }
 
-u32 layer_order[16];
-u32 layer_count;
+static u32 layer_order[16];
+static u32 layer_count;
 
 // Sorts active BG/OBJ layers and generates an ordered list of layers.
 // Things are drawn back to front, so lowest priority goes first.
@@ -2078,7 +2126,7 @@ static void render_backdrop(u32 start, u32 end, u16 *scanline)
 // Walks the list of layers in visibility order and renders them in the
 // specified mode (taking into consideration the first layer, etc).
 template <rendtype bgmode, rendtype objmode, typename dsttype>
-void tile_render_layers(u32 start, u32 end, dsttype *dst_ptr, u32 enabled_layers)
+static void tile_render_layers(u32 start, u32 end, dsttype *dst_ptr, u32 enabled_layers)
 {
     u32 lnum;
     u32 base_done = 0;
@@ -2555,12 +2603,11 @@ static void port_scene_line(u16 *line, u32 y)
     }
 }
 
-void update_scanline(void)
+// screen_offset: where the line goes. The line after it is used as a scratch area (objects that act as a window).
+static void paint_scanline(u16 *screen_offset)
 {
-    u32 pitch = get_screen_pitch();
     u16 dispcnt = read_ioreg(REG_ADDR_DISPCNT);
     u32 vcount = read_ioreg(REG_ADDR_VCOUNT);
-    u16 *screen_offset = get_screen_pixels() + (vcount * pitch);
     u32 video_mode = dispcnt & 0x07;
 
     u32 port_layers = (dispcnt >> 8) & active_layers[video_mode];
@@ -2615,6 +2662,13 @@ if (vcount >= 160) {
 
     if (gPortSceneZone && !(dispcnt & 0x80) && gPortBlank <= 0)
         port_scene_line(screen_offset, vcount);
+}
+
+// Moves the affine backgrounds on to the next line
+static void advance_affine(void)
+{
+    u32 vcount = read_ioreg(REG_ADDR_VCOUNT);
+    u32 video_mode = read_ioreg(REG_ADDR_DISPCNT) & 0x07;
 
     // Mode 0 does not use any affine params at all.
     if (video_mode) {
@@ -2642,6 +2696,39 @@ if (vcount >= 160) {
         }
     }
 }
+
+#if GPSP_THREADS
+static void paint_lines(int from, int to)
+{
+    int palette = -1;
+
+    for (int i = from; i < to; i++) {
+        const GpspLine *line = &gpspLines[i];
+
+        memcpy(REG_BASE, line->regs, GPSP_LINE_REGS);
+        if (line->palette != palette) {
+            palette = line->palette;
+            memcpy(PLTT, gpspPalettes[palette], PLTT_SIZE);
+        }
+        affine_reference_x[0] = line->affineX[0];
+        affine_reference_x[1] = line->affineX[1];
+        affine_reference_y[0] = line->affineY[0];
+        affine_reference_y[1] = line->affineY[1];
+        if (i == to - 1) {
+            // the scratch area would be a line that another thread paints
+            static u16 lastLine[2][DISPLAY_WIDTH];
+            paint_scanline(lastLine[0]);
+            memcpy(gba_screen_pixels + i * GBA_SCREEN_PITCH, lastLine[0], DISPLAY_WIDTH * sizeof(u16));
+        } else {
+            paint_scanline(gba_screen_pixels + i * GBA_SCREEN_PITCH);
+        }
+    }
+}
+#endif
+
+#ifdef GPSP_BAND
+extern "C" void GPSP_BAND(int from, int to) { paint_lines(from, to); }
+#else // the rest of the file is not needed by the extra threads
 
 PortShadowRaster gPortShRaster;
 extern "C" int Port_WaterLine(void);
@@ -2675,6 +2762,53 @@ static bool shadow_palette_begin(u16 *saved, int *bankA, int *bankB)
         saved[i] = PLTT[0x100 + ((i < 16) ? found[0] : found[1]) * 16 + (i & 15)];
     return true;
 }
+
+#ifdef __vita__
+extern "C" int gPortSkipPixels; // vita.c
+#else
+#define gPortSkipPixels 0
+#endif
+
+#if GPSP_THREADS
+GpspLine gpspLines[DISPLAY_HEIGHT];
+u16 gpspPalettes[DISPLAY_HEIGHT][PLTT_SIZE / sizeof(u16)];
+
+static void remember_line(int i)
+{
+    GpspLine *line = &gpspLines[i];
+    int palette = (i == 0) ? -1 : gpspLines[i - 1].palette;
+
+    memcpy(line->regs, REG_BASE, GPSP_LINE_REGS);
+    line->affineX[0] = affine_reference_x[0];
+    line->affineX[1] = affine_reference_x[1];
+    line->affineY[0] = affine_reference_y[0];
+    line->affineY[1] = affine_reference_y[1];
+    if (palette < 0 || memcmp(gpspPalettes[palette], PLTT, PLTT_SIZE) != 0) {
+        palette++;
+        memcpy(gpspPalettes[palette], PLTT, PLTT_SIZE);
+    }
+    line->palette = palette;
+}
+
+static void paint_remembered_lines(void)
+{
+    static void (*const paint[3])(int, int) = { paint_lines, gpsp_paint_band1, gpsp_paint_band2 };
+    static u16 savedPltt[PLTT_SIZE / sizeof(u16)];
+    u8 savedRegs[GPSP_LINE_REGS];
+    s32 savedAffine[4] = { affine_reference_x[0], affine_reference_x[1], affine_reference_y[0], affine_reference_y[1] };
+
+    // this thread paints with the real registers and palette
+    memcpy(savedRegs, REG_BASE, GPSP_LINE_REGS);
+    memcpy(savedPltt, PLTT, PLTT_SIZE);
+    Vita_PaintLines(paint, DISPLAY_HEIGHT);
+    memcpy(PLTT, savedPltt, PLTT_SIZE);
+    memcpy(REG_BASE, savedRegs, GPSP_LINE_REGS);
+    affine_reference_x[0] = savedAffine[0];
+    affine_reference_x[1] = savedAffine[1];
+    affine_reference_y[0] = savedAffine[2];
+    affine_reference_y[1] = savedAffine[3];
+}
+#endif
 
 void gpsp_draw_frame(u16 *framebuf)
 {
@@ -2711,7 +2845,12 @@ void gpsp_draw_frame(u16 *framebuf)
     // starts to be drawn
     u32 dispcnt = read_ioreg(REG_ADDR_DISPCNT);
     u32 video_mode = dispcnt & 0x07;
-    order_obj(video_mode);
+    if (!gPortSkipPixels)
+        order_obj(video_mode);
+#if GPSP_THREADS
+    // the widescreen pictures look colours up in a cache that depends on the order of the lines
+    const bool threads = !gPortSkipPixels && !gPortImgBgNow && Vita_PaintThreads() > 0;
+#endif
 
     for (i = 0; i < DISPLAY_HEIGHT; i++) {
         REG_VCOUNT = i;
@@ -2737,7 +2876,14 @@ void gpsp_draw_frame(u16 *framebuf)
             REG_BG3HOFS = gPortBg3LinesLiveOfs[i][0];
             REG_BG3VOFS = gPortBg3LinesLiveOfs[i][1];
         }
-        update_scanline();
+#if GPSP_THREADS
+        if (threads)
+            remember_line(i);
+        else
+#endif
+        if (!gPortSkipPixels)
+            paint_scanline(gba_screen_pixels + i * GBA_SCREEN_PITCH);
+        advance_affine();
 
         REG_DISPSTAT |= INTR_FLAG_HBLANK;
 
@@ -2758,6 +2904,10 @@ void gpsp_draw_frame(u16 *framebuf)
         for (k = 0; k < 32; k++)
             PLTT[0x100 + ((k < 16) ? shBankA : shBankB) * 16 + (k & 15)] = shadowSaved[k];
     }
+#if GPSP_THREADS
+    if (threads)
+        paint_remembered_lines();
+#endif
     video_reload_counters(true);
 }
 
@@ -2789,5 +2939,7 @@ void gpsp_draw_vram_view(u16 *buffer)
     }
 #endif
 }
+
+#endif // !GPSP_BAND
 
 #endif

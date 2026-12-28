@@ -17,6 +17,9 @@
 #endif
 
 #include <SDL.h>
+#ifdef __vita__
+#include "platform/port_vita.h"
+#endif
 #include "platform/port_trace.h"
 #include "task.h"
 #include "game/globals.h"
@@ -35,7 +38,7 @@
 #include "platform/shared/audio/cgb_audio.h"
 #endif
 
-ALIGNED(256) uint16_t gameImage[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+ALIGNED(256) uint16_t gameImage[DISPLAY_WIDTH * (DISPLAY_HEIGHT + 1)]; // the renderer uses the line after the current one as scratch
 
 #if ENABLE_VRAM_VIEW
 uint16_t vramBuffer[VRAM_VIEW_WIDTH * VRAM_VIEW_HEIGHT];
@@ -62,10 +65,31 @@ bool headless = false;
 
 #if PORT_HAS_OPTIONS
 static SDL_GameController *sController = NULL;
-static u16 padKeys = 0;
-// the directions of the left stick, kept apart from the buttons: a stick that moves a little at rest
-// must not let go of a direction held on the D-pad
-static u16 stickKeys = 0;
+static u16 padKeys = 0; // buttons and d-pad
+static u16 stickKeys = 0; // left stick: on its own, because it reports the slightest tremble even when nobody touches it
+
+// The stick as a d-pad direction. Once on, a direction stays until the stick is clearly on its way back, or a value that
+// trembles around the limit would switch it on and off.
+static u16 StickDirection(int value, u16 negative, u16 positive)
+{
+    if (value < ((stickKeys & negative) ? -12000 : -16000))
+        return negative;
+    if (value > ((stickKeys & positive) ? 12000 : 16000))
+        return positive;
+    return 0;
+}
+
+// The d-pad wins over the stick: left and right at the same time do not exist on the GBA
+static u16 PadInput(void)
+{
+    u16 stick = stickKeys;
+
+    if (padKeys & (DPAD_LEFT | DPAD_RIGHT))
+        stick &= ~(DPAD_LEFT | DPAD_RIGHT);
+    if (padKeys & (DPAD_UP | DPAD_DOWN))
+        stick &= ~(DPAD_UP | DPAD_DOWN);
+    return padKeys | stick;
+}
 #endif
 
 #ifdef __PSP__
@@ -74,6 +98,13 @@ static SDL_Rect pspDestRect;
 #endif
 
 double lastGameTime = 0;
+#ifdef __vita__
+// shown by the FPS counter: averages over half a second, in 1/10 ms
+int gPortWorkTime = 0; // everything the CPU does for a frame, without waiting for the screen
+int gPortDrawTime = 0; // the software renderer alone
+static Uint64 sWorkStart = 0, sWorkSum = 0, sDrawSum = 0;
+static int sWorkCount = 0;
+#endif
 #if PORT_HAS_OPTIONS
 static bool sDbgMuted = false;
 double Port_GameSpeed(void);
@@ -244,6 +275,9 @@ int main(int argc, char **argv)
 #ifdef __PSP__
     setupPspCallbacks();
 #endif
+#ifdef __vita__
+    Vita_Init();
+#endif
 
     const char *headlessEnv = getenv("HEADLESS");
 
@@ -295,6 +329,9 @@ int main(int argc, char **argv)
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) < 0) {
         fprintf(stderr, "SDL could not initialize! SDL_Error: %s\n", SDL_GetError());
+#ifdef __vita__
+        Vita_Log("SDL_Init: %s", SDL_GetError());
+#endif
         return 1;
     }
 
@@ -322,6 +359,8 @@ int main(int argc, char **argv)
 
 #ifdef __PSP__
     sdlWindow = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 480, 272, SDL_WINDOW_SHOWN);
+#elif defined(__vita__)
+    sdlWindow = SDL_CreateWindow(title, 0, 0, VITA_SCREEN_W, VITA_SCREEN_H, SDL_WINDOW_SHOWN);
 #else
 #if PORT_HAS_OPTIONS
     sdlWindow = SDL_CreateWindow(title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, Port_InitialWindowWidth(),
@@ -333,6 +372,9 @@ int main(int argc, char **argv)
 #endif
     if (sdlWindow == NULL) {
         fprintf(stderr, "Window could not be created! SDL_Error: %s\n", SDL_GetError());
+#ifdef __vita__
+        Vita_Log("SDL_CreateWindow: %s", SDL_GetError());
+#endif
         return 1;
     }
 
@@ -376,6 +418,9 @@ int main(int argc, char **argv)
 #endif
     if (sdlRenderer == NULL) {
         fprintf(stderr, "Renderer could not be created! SDL_Error: %s\n", SDL_GetError());
+#ifdef __vita__
+        Vita_Log("SDL_CreateRenderer: %s", SDL_GetError());
+#endif
         return 1;
     }
 
@@ -402,9 +447,23 @@ int main(int argc, char **argv)
     SDL_RenderSetLogicalSize(vramRenderer, vramWindowWidth, vramWindowHeight);
 #endif
 
+#ifdef __vita__
+    {
+        SDL_RendererInfo info;
+        if (SDL_GetRendererInfo(sdlRenderer, &info) == 0)
+            Vita_Log("renderer: %s", info.name);
+        Vita_Log("controllers: %d, opened: %s", SDL_NumJoysticks(), sController != NULL ? SDL_GameControllerName(sController) : "none");
+    }
+    // the GPU driver of SDL has no 1555 format: with ABGR1555 it would convert every frame the slow way
+    sdlTexture = SDL_CreateTexture(sdlRenderer, SDL_PIXELFORMAT_BGR565, SDL_TEXTUREACCESS_STREAMING, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+#else
     sdlTexture = SDL_CreateTexture(sdlRenderer, SDL_PIXELFORMAT_ABGR1555, SDL_TEXTUREACCESS_STREAMING, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+#endif
     if (sdlTexture == NULL) {
         fprintf(stderr, "Texture could not be created! SDL_Error: %s\n", SDL_GetError());
+#ifdef __vita__
+        Vita_Log("SDL_CreateTexture: %s", SDL_GetError());
+#endif
         return 1;
     }
 
@@ -428,10 +487,16 @@ int main(int argc, char **argv)
     want.format = AUDIO_S16;
     want.channels = 2;
     want.samples = (want.freq / 60);
+#ifdef __vita__
+    want.samples = 512; // SDL would make it 1024: 21 ms more between a jump and its sound
+#endif
     cgb_audio_init(want.freq);
 
     if (SDL_OpenAudio(&want, 0) < 0) {
         SDL_Log("Failed to open audio: %s", SDL_GetError());
+#ifdef __vita__
+        Vita_Log("SDL_OpenAudio: %s", SDL_GetError());
+#endif
     } else {
         if (want.format != AUDIO_S16) /* we let this one thing change. */
             SDL_Log("We didn't get S16 audio format.");
@@ -509,7 +574,7 @@ void VBlankIntrWait(void)
                     deltaTime = dt;
                 } else {
                     deltaTime = (double)((curGameTime - lastGameTime) / (double)SDL_GetPerformanceFrequency());
-#if PORT_HAS_OPTIONS
+#if PORT_HAS_OPTIONS && !defined(__vita__) // the Vita has its own way of counting frames: Vita_FrameSteps(), below
                     if (gPortOptions.vsync && lastGameTime != 0) {
                         // With VSync the game's frames are counted in screen refreshes, not read off the
                         // clock: the time between two refreshes wobbles around 1/60 s, so the clock
@@ -533,6 +598,13 @@ void VBlankIntrWait(void)
                 }
                 lastGameTime = curGameTime;
 
+#ifdef __vita__
+                if (!stepOneFrame) {
+                    // a whole number of frames, plus a hair so that rounding cannot lose one
+                    accumulator = Vita_FrameSteps(deltaTime, dt) * dt + dt * 0.001;
+                    deltaTime = 0;
+                }
+#endif
                 accumulator += deltaTime;
             } else {
                 newFrameRequested = FALSE;
@@ -551,6 +623,10 @@ void VBlankIntrWait(void)
                 }
                 TRACE("k7 stored fa=%d", (int)frameAvailable);
                 if (frameAvailable) {
+#ifdef __vita__
+                    // the console fell behind and this frame would be replaced before it is shown: do not paint it
+                    gPortSkipPixels = accumulator >= dt * 2;
+#endif
                     VDraw(sdlTexture);
                     TRACE("b vblank");
                     frameAvailable = FALSE;
@@ -611,7 +687,23 @@ void VBlankIntrWait(void)
 #ifdef _WIN32
         sPortHeartbeat++;
 #endif
+#ifdef __vita__
+        Vita_SaveTick(sSaveFile, FLASH_BASE, sizeof(FLASH_BASE), 0);
+        SDL_RenderFlush(sdlRenderer);
+        if (sWorkStart != 0)
+            sWorkSum += SDL_GetPerformanceCounter() - sWorkStart;
+        if (++sWorkCount == 30) {
+            Uint64 unit = SDL_GetPerformanceFrequency() * 30 / 10000;
+            gPortWorkTime = (int)(sWorkSum / unit);
+            gPortDrawTime = (int)(sDrawSum / unit);
+            sWorkSum = sDrawSum = 0;
+            sWorkCount = 0;
+        }
         SDL_RenderPresent(sdlRenderer);
+        sWorkStart = SDL_GetPerformanceCounter();
+#else
+        SDL_RenderPresent(sdlRenderer);
+#endif
 #if ENABLE_VRAM_VIEW
         SDL_RenderPresent(vramRenderer);
 #endif
@@ -644,8 +736,14 @@ void VBlankIntrWait(void)
 #if PORT_HAS_OPTIONS
     Port_Shutdown();
 #endif
+#ifdef __vita__
+    Vita_SaveTick(sSaveFile, FLASH_BASE, sizeof(FLASH_BASE), 1);
+#endif
     CloseSaveFile();
 
+#ifdef __vita__
+    Vita_Exit(); // the system takes back the window, the sound and the threads
+#endif
     SDL_DestroyWindow(sdlWindow);
     SDL_Quit();
 #ifdef __PSP__
@@ -665,6 +763,10 @@ static void ReadSaveFile(char *path)
     if (sSaveFile == NULL) {
         // play without saving instead of crashing
         memset(FLASH_BASE, 0xFF, sizeof(FLASH_BASE));
+#ifdef __vita__
+        Vita_Log("the save file cannot be opened or created in " VITA_DATA_DIR);
+        return;
+#endif
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING, "Sonic Advance 2 Redux",
                                  "The save file can't be opened or created, so progress won't be saved this session.\n\n"
                                  "Move the game to a folder you can write to, or check that sa2.sav isn't read-only "
@@ -687,15 +789,22 @@ static void ReadSaveFile(char *path)
     for (int i = bytesRead; i < sizeof(FLASH_BASE); i++) {
         FLASH_BASE[i] = 0xFF;
     }
+#ifdef __vita__
+    Vita_SaveOpened(FLASH_BASE, sizeof(FLASH_BASE), bytesRead == (int)sizeof(FLASH_BASE));
+#endif
 }
 
 static void StoreSaveFile()
 {
+#ifdef __vita__
+    Vita_SaveRequest(); // written by Vita_SaveTick() a moment later
+#else
     if (sSaveFile != NULL) {
         fseek(sSaveFile, 0, SEEK_SET);
         fwrite(FLASH_BASE, 1, sizeof(FLASH_BASE), sSaveFile);
         fflush(sSaveFile);
     }
+#endif
 }
 
 void Platform_StoreSaveFile(void) { StoreSaveFile(); }
@@ -785,19 +894,27 @@ u32 fullScreenFlags = 0;
 static SDL_DisplayMode sdlDispMode = { 0 };
 
 // PC-only sound effects for the Boss Rush test (mono 48 kHz signed 16-bit), mixed on top of the game audio
-__asm__(".section .rdata,\"dr\"\n"
+#ifdef _WIN32
+#define SFX_SECTION ".section .rdata,\"dr\"\n"
+#else
+#define SFX_SECTION ".section .rodata\n.balign 4\n"
+#endif
+#define SFX_ALIGN ".balign 4\n"
+__asm__(SFX_SECTION
         ".global sPortDoorRaw\n"
         "sPortDoorRaw:\n"
         ".incbin \"data/port/door.raw\"\n"
         ".global sPortDoorRawEnd\n"
         "sPortDoorRawEnd:\n"
         ".byte 0\n"
+        SFX_ALIGN
         ".global sPortTapeRaw\n"
         "sPortTapeRaw:\n"
         ".incbin \"data/port/tape.raw\"\n"
         ".global sPortTapeRawEnd\n"
         "sPortTapeRawEnd:\n"
         ".byte 0\n"
+        SFX_ALIGN
         ".global sPortShadowRaw\n"
         "sPortShadowRaw:\n"
         ".incbin \"data/port/shadow.raw\"\n"
@@ -876,6 +993,10 @@ static void MixSfx(s16 *buf, uint32_t samples)
 int Port_ExeMusicOn(void);
 void Port_ExeMusicMix(short *buf, unsigned samples);
 
+#ifdef __vita__
+int gPortSoundBlock = 0;
+#endif
+
 void Platform_QueueAudio(const s16 *data, uint32_t bytesCount)
 {
     static s16 sMix[32768];
@@ -897,6 +1018,22 @@ void Platform_QueueAudio(const s16 *data, uint32_t bytesCount)
         Port_ExeMusicMix(sMix, bytesCount / 2);
         data = sMix;
     }
+#ifdef __vita__
+    {
+        static const s16 silence[VITA_SOUND_QUEUE * 2];
+        int queued = (int)(SDL_GetQueuedAudioSize(1) / 4);
+
+        // start, or the queue ran dry while loading: a short silence first, or it would run dry again at once
+        if (queued == 0) {
+            static int times;
+            SDL_QueueAudio(1, silence, sizeof(silence));
+            if (times > 0 && times <= 20)
+                Vita_Log("sound queue empty after %u ms", (unsigned)SDL_GetTicks());
+            times++;
+        }
+        gPortSoundBlock = Vita_SoundBlock(queued);
+    }
+#endif
     SDL_QueueAudio(1, data, bytesCount);
     // printf("Queueing %d\n, QueueSize %d\n", bytesCount, SDL_GetQueuedAudioSize(1));
 }
@@ -1048,6 +1185,12 @@ void ProcessSDLEvents(void)
                         if (down)
                             Port_OpenOptionsMenu();
                         break;
+#ifdef __vita__
+                    case SDL_CONTROLLER_BUTTON_Y: // Triangle opens the settings, unless the player gave it another job
+                        if (down && mask == 0)
+                            Port_OpenOptionsMenu();
+                        break;
+#endif
                     default: break;
                 }
 
@@ -1072,17 +1215,9 @@ void ProcessSDLEvents(void)
                             padKeys &= ~tm;
                     }
                 } else if (event.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) {
-                    stickKeys &= ~(DPAD_LEFT | DPAD_RIGHT);
-                    if (event.caxis.value < -16000)
-                        stickKeys |= DPAD_LEFT;
-                    else if (event.caxis.value > 16000)
-                        stickKeys |= DPAD_RIGHT;
+                    stickKeys = (stickKeys & ~(DPAD_LEFT | DPAD_RIGHT)) | StickDirection(event.caxis.value, DPAD_LEFT, DPAD_RIGHT);
                 } else if (event.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) {
-                    stickKeys &= ~(DPAD_UP | DPAD_DOWN);
-                    if (event.caxis.value < -16000)
-                        stickKeys |= DPAD_UP;
-                    else if (event.caxis.value > 16000)
-                        stickKeys |= DPAD_DOWN;
+                    stickKeys = (stickKeys & ~(DPAD_UP | DPAD_DOWN)) | StickDirection(event.caxis.value, DPAD_UP, DPAD_DOWN);
                 }
                 break;
 #endif
@@ -1143,7 +1278,7 @@ u16 Platform_GetKeyInput(void)
     if (Port_MenuIsOpen())
         return 0; // the menu owns the input
     TRACE("k5 keys=%x pad=%x gp=%x", (unsigned)keys, (unsigned)padKeys, (unsigned)gamepadKeys);
-    return gamepadKeys | keys | padKeys | stickKeys;
+    return gamepadKeys | keys | PadInput();
 #else
     return (gamepadKeys != 0) ? gamepadKeys : keys;
 #endif
@@ -1156,7 +1291,7 @@ u16 Platform_GetKeyInput(void)
 #if PORT_HAS_OPTIONS
     if (Port_MenuIsOpen())
         return 0; // the menu owns the input
-    return keys | padKeys | stickKeys;
+    return keys | PadInput();
 #else
     return keys;
 #endif
@@ -1178,12 +1313,29 @@ void VDraw(SDL_Texture *texture)
     Port_ShadowPrepare();
     Port_PreDraw();
 #endif
+#ifdef __vita__
+    Uint64 drawStart = SDL_GetPerformanceCounter();
     gpsp_draw_frame(gameImage);
+    sDrawSum += SDL_GetPerformanceCounter() - drawStart;
+#else
+    gpsp_draw_frame(gameImage);
+#endif
 #if PORT_HAS_OPTIONS
     Port_BrCompose(gameImage);
     Port_MpCompose(gameImage);
     Port_OptionsCompose(gameImage);
+#ifdef __vita__
+    {
+        void *pixels;
+        int pitch;
+        if (!gPortSkipPixels && SDL_LockTexture(texture, NULL, &pixels, &pitch) == 0) {
+            Vita_ConvertFrame(pixels, pitch, Port_ProcessFrame(gameImage), DISPLAY_WIDTH, DISPLAY_HEIGHT);
+            SDL_UnlockTexture(texture);
+        }
+    }
+#else
     SDL_UpdateTexture(texture, NULL, Port_ProcessFrame(gameImage), DISPLAY_WIDTH * sizeof(Uint16));
+#endif
     Port_FrameTick();
 #else
     SDL_UpdateTexture(texture, NULL, gameImage, DISPLAY_WIDTH * sizeof(Uint16));

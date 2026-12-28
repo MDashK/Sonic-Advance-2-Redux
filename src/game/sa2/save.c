@@ -64,10 +64,18 @@ static u16 EraseSaveSector(s16 sectorNum);
 static bool16 HasChangesToSave(void);
 static bool16 StringEquals(u16 *string1, u16 *string2, s16 length);
 
+// 64-bit PC builds add up every other word (the low half of each uintptr_t). The Vita does the same, so that the
+// save file can go from one to the other: with another sum the game takes it for damaged and erases it.
+#ifdef __vita__
+#define CHECKSUM_STEP 8
+#else
+#define CHECKSUM_STEP sizeof(uintptr_t)
+#endif
+
 #define CalcChecksum(save)                                                                                                                 \
     ({                                                                                                                                     \
         u32 j, checksum = 0;                                                                                                               \
-        for (j = 0; j < SECTOR_CHECKSUM_OFFSET; j += sizeof(uintptr_t)) {                                                                  \
+        for (j = 0; j < SECTOR_CHECKSUM_OFFSET; j += CHECKSUM_STEP) {                                                                      \
             checksum += *(uintptr_t *)((void *)(save) + j);                                                                                \
         }                                                                                                                                  \
         checksum;                                                                                                                          \

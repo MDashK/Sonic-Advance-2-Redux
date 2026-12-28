@@ -21,6 +21,10 @@
 
 ---
 
+> **PS Vita port.** This fork adds a native PS Vita version (online features left out). Get `sa2_redux_vita.vpk` from the
+> Releases page, install it, and copy your own Sonic Advance 2 (USA) ROM to `ux0:data/SonicAdvance2Redux/`.
+> Building it yourself and how it works: [vita/README.md](vita/README.md). The rest of this file is the original PC README.
+
 Sonic Advance 2 Redux is a fan-made **native PC port** built on the
 [SAT-R/sa2](https://github.com/SAT-R/sa2) decompilation.
 

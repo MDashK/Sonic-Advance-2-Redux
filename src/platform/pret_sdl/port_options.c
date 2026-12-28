@@ -9,6 +9,9 @@
 
 #include "platform/port_options_sdl.h"
 #include "platform/port_options_ui.h"
+#ifdef __vita__
+#include "platform/port_vita.h"
+#endif
 
 #if PORT_HAS_OPTIONS
 
@@ -56,6 +59,21 @@ extern double lastGameTime;
 // Saves and settings stay next to the exe when that folder can be written (portable install).
 // Otherwise they go to %APPDATA%\Sonic Advance 2 Redux\UserData\ (copied from the game
 // folder the first time). Returns NULL when neither place can be written.
+#ifdef __vita__
+const char *Port_DataFilePath(const char *name, char *out, size_t outSize)
+{
+    FILE *f;
+
+    snprintf(out, outSize, VITA_DATA_DIR "%s", name);
+    f = fopen(out, "r+b");
+    if (f == NULL)
+        f = fopen(out, "ab");
+    if (f == NULL)
+        return NULL;
+    fclose(f);
+    return out;
+}
+#else
 const char *Port_DataFilePath(const char *name, char *out, size_t outSize)
 {
     char prefFile[1024];
@@ -104,6 +122,7 @@ const char *Port_DataFilePath(const char *name, char *out, size_t outSize)
     snprintf(out, outSize, "%s", prefFile);
     return out;
 }
+#endif
 
 static const char *ConfigPath(void)
 {
@@ -127,14 +146,20 @@ static const char *ConfigPath(void)
 u8 gPortDebugEnabled = PORT_DEBUG_DEFAULT;
 u8 gPortShowConsole = 0;
 
+#ifdef __vita__
+#define SHARP_FACTOR 2 // the screen shows the picture 2.25 times larger
+#define PORT_SCALING_DEFAULT PORT_SCALING_SHARP // plain pixels come out uneven at that size
+#else
 #define SHARP_FACTOR 4
+#define PORT_SCALING_DEFAULT PORT_SCALING_PIXEL
+#endif
 #define GRID_FACTOR  3
 
 struct PortOptions gPortOptions = {
     .fullscreen = 0,
     .windowScale = 3,
     .aspect = PORT_ASPECT_WIDE,
-    .scaling = PORT_SCALING_PIXEL,
+    .scaling = PORT_SCALING_DEFAULT,
     .integerScale = 0,
     .vsync = 1,
     .showFps = 0,
@@ -368,6 +393,10 @@ u16 Port_PadMask(int button)
     for (int i = 0; i < B_COUNT; i++)
         if (sPadBind[i] == button)
             m |= sBindMask[i];
+#ifdef __vita__
+    if (m == 0 && button == SDL_CONTROLLER_BUTTON_X)
+        m = B_BUTTON; // Square attacks as well, unless the player gave it another job
+#endif
     return m;
 }
 
@@ -443,7 +472,9 @@ void Port_Load(void)
     fclose(f);
     // options that no longer have a menu entry: always the defaults, whatever an old cfg says
     gPortOptions.aspect = PORT_ASPECT_WIDE;
+#ifndef __vita__
     gPortOptions.showFps = 0;
+#endif
     gPortOptions.rumble = 0;
     if (!gPortDebugEnabled) {
         // debug off: nothing saved from an earlier run may stay active
@@ -756,6 +787,9 @@ static bool IsFullscreen(void)
 
 static void ApplyWindowSize(void)
 {
+#ifdef __vita__
+    return; // always the whole screen
+#endif
     if (IsFullscreen())
         return;
     SDL_SetWindowSize(sdlWindow, Port_InitialWindowWidth(), Port_InitialWindowHeight());
@@ -775,6 +809,10 @@ static void ForceFixedOptions(void)
     gPortOptions.dbgSpeed = 3;
     gPortOptions.dbgRings = 0;
     gPortOptions.dbgLives = 0;
+#ifdef __vita__
+    gPortOptions.fullscreen = 0;
+    gPortOptions.muteUnfocused = 0;
+#endif
 }
 
 static void ApplyAll(void)
@@ -1304,7 +1342,7 @@ static void ResetDisplay(void)
     gPortOptions.fullscreen = 0;
     gPortOptions.windowScale = 3;
     gPortOptions.aspect = PORT_ASPECT_WIDE;
-    gPortOptions.scaling = PORT_SCALING_PIXEL;
+    gPortOptions.scaling = PORT_SCALING_DEFAULT;
     gPortOptions.integerScale = 0;
     gPortOptions.vsync = 1;
     gPortOptions.showFps = 0;
@@ -1316,14 +1354,19 @@ static void ResetDisplay(void)
 }
 
 static const struct MenuItem sDisplayItems[] = {
+#ifndef __vita__
     { "FULLSCREEN", &gPortOptions.fullscreen, 0, 1, sOffOn, "ALT+ENTER ALSO TOGGLES THIS.", NULL },
     { "WINDOW SIZE", &gPortOptions.windowScale, 1, 6, sWindowSizes, "SIZE OF THE WINDOW WHEN NOT IN FULLSCREEN.", NULL },
+#endif
     { "SCALING", &gPortOptions.scaling, 0, 2, sScalings, "SHARP KEEPS PIXELS CRISP BUT SMOOTHS THE EDGES.", NULL },
     { "INTEGER SCALE", &gPortOptions.integerScale, 0, 1, sOffOn, "WHOLE-NUMBER ZOOM: EVERY PIXEL THE SAME SIZE, WITH BLACK BORDERS.", NULL },
     { "VSYNC", &gPortOptions.vsync, 0, 1, sOffOn, "TURN OFF IF THE GAME FEELS LAGGY.", NULL },
     { "SCANLINES", &gPortOptions.scanlines, 0, 3, sScanlineNames, "DARK LINES BETWEEN ROWS OF PIXELS (LOOKS BEST AT 3X+).", NULL },
     { "LCD GRID", &gPortOptions.lcdGrid, 0, 1, sOffOn, "FAINT GRID BETWEEN PIXELS, LIKE A HANDHELD SCREEN.", NULL },
     { "COLOR", &gPortOptions.colorMode, 0, 3, sColorNames, "GBA LCD IMITATES THE ORIGINAL SCREEN'S COLORS.", NULL },
+#ifdef __vita__
+    { "SHOW FPS", &gPortOptions.showFps, 0, 1, sOffOn, "GAME SPEED AND THE TIME NEEDED FOR EACH FRAME (16.7 MS OR LESS IS FULL SPEED).", NULL },
+#endif
     { "RESET DISPLAY", NULL, 0, 0, NULL, "BACK TO THE DEFAULT DISPLAY AND PICTURE SETTINGS.", ResetDisplay },
 };
 
@@ -1341,7 +1384,9 @@ static const struct MenuItem sSoundItems[] = {
     { "MASTER VOLUME", &gPortOptions.volume, 0, 15, sVolumeNames, "OVERALL GAME VOLUME. ABOVE 100% BOOSTS A QUIET MIX.", NULL },
     { "MUSIC VOLUME", &gPortOptions.musicVol, 0, 10, sMixNames, "VOLUME OF THE MUSIC ONLY.", NULL },
     { "SFX VOLUME", &gPortOptions.sfxVol, 0, 10, sMixNames, "VOLUME OF THE SOUND EFFECTS ONLY.", NULL },
+#ifndef __vita__
     { "MUTE IN BACKGROUND", &gPortOptions.muteUnfocused, 0, 1, sOffOn, "SILENCE THE GAME WHILE ITS WINDOW IS NOT IN FOCUS.", NULL },
+#endif
     { "RESET SOUND", NULL, 0, 0, NULL, "BACK TO THE DEFAULT VOLUMES.", ResetSound },
 };
 
@@ -1365,14 +1410,22 @@ static void ResetGameplay(void)
     gPortOptions.rumble = 0;
 }
 
+#ifdef __vita__
+#define PORT_R_HINT "R"
+#define PORT_L_HINT ""
+#else
+#define PORT_R_HINT "R (D KEY)"
+#define PORT_L_HINT " (S KEY)"
+#endif
+
 static const char *const sSpRingNames[] = { "1", "2", "3", "4", "5", "6", "7" };
 
 int Port_SpRingsRequired(void) { return (gPortOptions.spRings >= 1 && gPortOptions.spRings <= 7) ? gPortOptions.spRings : 7; }
 
 static const struct MenuItem sGameplayItems[] = {
     { "DROP DASH", &gPortOptions.dropDash, 0, 1, sOffOn, "SONIC ONLY. JUMP, PRESS JUMP AGAIN AND HOLD IT, THEN LAND.", NULL },
-    { "PEEL OUT", &gPortOptions.peelOut, 0, 1, sOffOn, "STAND STILL, HOLD R (D KEY), THEN LET GO TO SHOOT FORWARD.", NULL },
-    { "BOOST", &gPortOptions.boost, 0, 1, sOffOn, "HOLD THE L BUTTON (S KEY) TO BOOST. THE GAUGE FILLS WITH RINGS AND ENEMIES.", NULL },
+    { "PEEL OUT", &gPortOptions.peelOut, 0, 1, sOffOn, "STAND STILL, HOLD " PORT_R_HINT ", THEN LET GO TO SHOOT FORWARD.", NULL },
+    { "BOOST", &gPortOptions.boost, 0, 1, sOffOn, "HOLD THE L BUTTON" PORT_L_HINT " TO BOOST. THE GAUGE FILLS WITH RINGS AND ENEMIES.", NULL },
     { "BOOST SPEED", &gPortOptions.boostPower, 0, 2, sPowerNames, "TOP SPEED WHILE THE BOOST IS HELD.", NULL },
     { "SPECIAL RINGS", &gPortOptions.spRings, 1, 7, sSpRingNames, "SPECIAL RINGS NEEDED IN AN ACT TO ENTER THE SPECIAL STAGE. THE ORIGINAL IS 7.", NULL },
     { "RESET GAMEPLAY", NULL, 0, 0, NULL, "BACK TO THE ORIGINAL GAME: EXTRA MOVES OFF, 7 SPECIAL RINGS.", ResetGameplay },
@@ -1987,23 +2040,29 @@ static const struct MenuItem sDebugItems[] = {
 #if (GAME == GAME_SA2)
     { "POSITION INFO", &gPortOptions.dbgInfo, 0, 1, sOffOn, "SHOWS POSITION, SPEED AND RINGS DURING A STAGE.", NULL },
     { "INVINCIBILITY", &gPortOptions.dbgGod, 0, 1, sOffOn, "NO DAMAGE FROM ENEMIES AND HAZARDS.", NULL },
+#ifndef __vita__
     { "INSTA KILL BOSS", &gPortOptions.dbgBossKill, 0, 1, sOffOn, "PRESS F5 DURING A BOSS FIGHT TO DEFEAT IT AT ONCE.", NULL },
+#endif
 #if PORT_SONIC_EXE
     { "SONIC.EXE EGG", &gPortOptions.dbgSonicExe, 0, 1, sOffOn, "SHOWS THE SONIC.EXE BUTTON IN THE BOSS RUSH MENU (OFF BY DEFAULT). ON SHOWS IT.", NULL },
 #endif
     { "UNLOCK EVERYTHING", NULL, 0, 0, NULL, "ALL CHARACTERS, ZONES AND CHAOS EMERALDS. SAVES RIGHT AWAY.", UnlockEverything },
     { "SELECT STAGE", NULL, 0, 0, NULL, "PICK A CHARACTER AND START ANY STAGE, BOSS OR SPECIAL STAGE.", OpenStageSelect },
     { "SCENE VIEWER", NULL, 0, 0, NULL, "PLAY ANY CUTSCENE TO TEST IT. THE CURRENT SCREEN IS LEFT.", OpenSceneViewer },
+#if PORT_HAS_ONLINE
     { "LOAD MP", NULL, 0, 0, NULL, "OPEN THE ONLINE MULTIPLAYER SCREENS WITH TWO PLAYERS.", OpenLoadMp },
+#endif
     { "ANIMATION VIEWER", NULL, 0, 0, NULL, "SONIC AND SHADOW SIDE BY SIDE ON AN EMPTY SCREEN TO COMPARE ANIMATIONS.", OpenAnimViewer },
 #endif
     { "RESET DEBUG", NULL, 0, 0, NULL, "TURN EVERY DEBUG OPTION OFF.", ResetDebug },
 };
 
 static const char *const sDebugNotes[] = {
+#ifndef __vita__
     "HOTKEYS: SPACE = HOLD TO FAST FORWARD",
     "CTRL+P = PAUSE   F10 = STEP ONE FRAME",
     "CTRL+R = SOFT RESET",
+#endif
     NULL,
 };
 
@@ -2020,7 +2079,11 @@ static const struct MenuPage sPages[] = {
     { "GAMEPLAY", sGameplayItems, (int)(sizeof(sGameplayItems) / sizeof(sGameplayItems[0])), sGameplayNotes, 0 },
     { "HUD", sHudItems, (int)(sizeof(sHudItems) / sizeof(sHudItems[0])), NULL, 0 },
 #endif
+#ifdef __vita__
+    { "CONTROLS", NULL, B_COUNT + 1, NULL, 2 }, // buttons only
+#else
     { "CONTROLS", NULL, B_COUNT + 2, NULL, 3 },
+#endif
     { "DEBUG", sDebugItems, (int)(sizeof(sDebugItems) / sizeof(sDebugItems[0])), sDebugNotes, 0 },
 #if (GAME == GAME_SA2)
     { "SCENE VIEWER", sSceneItems, (int)(sizeof(sSceneItems) / sizeof(sSceneItems[0])), NULL, 0 },
@@ -2379,6 +2442,9 @@ void Port_MenuPadButton(int button)
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: MenuNavigate(NAV_RIGHT); break;
         case SDL_CONTROLLER_BUTTON_A: MenuNavigate(NAV_OK); break;
         case SDL_CONTROLLER_BUTTON_B:
+#ifdef __vita__
+        case SDL_CONTROLLER_BUTTON_Y: // Triangle opened it
+#endif
         case SDL_CONTROLLER_BUTTON_START:
         case SDL_CONTROLLER_BUTTON_BACK: MenuNavigate(NAV_BACK); break;
         case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: MenuNavigate(NAV_PAGE_PREV); break;
@@ -2398,26 +2464,50 @@ static void FillRect(SDL_Renderer *r, int x, int y, int w, int h, Uint8 cr, Uint
     SDL_RenderFillRect(r, &rect);
 }
 
+#ifdef __vita__
+#define PORT_CLOSE_KEY "CIRCLE"
+#define PORT_BACK_BUTTON "CIRCLE"
+#define PORT_BIND_HINT "PRESS CROSS, THEN THE NEW BUTTON."
+#define PORT_BIND_HINT_PAD PORT_BIND_HINT
+#else
+#define PORT_CLOSE_KEY "ESC"
+#define PORT_BACK_BUTTON "B"
+#define PORT_BIND_HINT "PRESS ENTER, THEN A GAMEPAD BUTTON OR TRIGGER."
+#define PORT_BIND_HINT_PAD "PRESS A, THEN A GAMEPAD BUTTON OR TRIGGER."
+#endif
+
 static const char *PadButtonName(int b)
 {
     switch (b) {
+#ifdef __vita__
+        case SDL_CONTROLLER_BUTTON_A: return "CROSS";
+        case SDL_CONTROLLER_BUTTON_B: return "CIRCLE";
+        case SDL_CONTROLLER_BUTTON_X: return "SQUARE";
+        case SDL_CONTROLLER_BUTTON_Y: return "TRIANGLE";
+        case SDL_CONTROLLER_BUTTON_BACK: return "SELECT";
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return "L";
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return "R";
+        case PAD_TRIGGER_L: return "L2";
+        case PAD_TRIGGER_R: return "R2";
+#else
         case SDL_CONTROLLER_BUTTON_A: return "A";
         case SDL_CONTROLLER_BUTTON_B: return "B";
         case SDL_CONTROLLER_BUTTON_X: return "X";
         case SDL_CONTROLLER_BUTTON_Y: return "Y";
         case SDL_CONTROLLER_BUTTON_BACK: return "BACK";
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return "LB";
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return "RB";
+        case PAD_TRIGGER_L: return "LT";
+        case PAD_TRIGGER_R: return "RT";
+#endif
         case SDL_CONTROLLER_BUTTON_GUIDE: return "GUIDE";
         case SDL_CONTROLLER_BUTTON_START: return "START";
         case SDL_CONTROLLER_BUTTON_LEFTSTICK: return "L STICK";
         case SDL_CONTROLLER_BUTTON_RIGHTSTICK: return "R STICK";
-        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: return "LB";
-        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return "RB";
         case SDL_CONTROLLER_BUTTON_DPAD_UP: return "D-PAD UP";
         case SDL_CONTROLLER_BUTTON_DPAD_DOWN: return "D-PAD DOWN";
         case SDL_CONTROLLER_BUTTON_DPAD_LEFT: return "D-PAD LEFT";
         case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return "D-PAD RIGHT";
-        case PAD_TRIGGER_L: return "LT";
-        case PAD_TRIGGER_R: return "RT";
         default: return "-";
     }
 }
@@ -2791,7 +2881,7 @@ static void DrawMenuInner(SDL_Renderer *r, float dt)
         if (sCapture >= 0)
             snprintf(text, sizeof(text), "%s", BindKind(page) == 1 ? "PRESS THE NEW KEY NOW. ESC CANCELS." : "PRESS THE NEW BUTTON OR TRIGGER NOW.");
         else if (sCursor < 0) {
-            snprintf(text, sizeof(text), "%s", emb ? "LEFT AND RIGHT (OR L AND R) SWITCH TABS. B GOES BACK TO THE GAME OPTIONS." : "LEFT AND RIGHT SWITCH TABS. ESC CLOSES THE MENU.");
+            snprintf(text, sizeof(text), "%s", emb ? "LEFT AND RIGHT (OR L AND R) SWITCH TABS. B GOES BACK TO THE GAME OPTIONS." : "LEFT AND RIGHT SWITCH TABS. " PORT_CLOSE_KEY " CLOSES THE MENU.");
             for (i = 0; page->notes != NULL && page->notes[i] != NULL; i++) {
                 strncat(text, " ", sizeof(text) - strlen(text) - 1);
                 strncat(text, page->notes[i], sizeof(text) - strlen(text) - 1);
@@ -2799,7 +2889,7 @@ static void DrawMenuInner(SDL_Renderer *r, float dt)
         } else if (page->kind == 3 && sCursor == 0)
             snprintf(text, sizeof(text), "%s", "LEFT AND RIGHT SWITCH BETWEEN SETTING THE KEYBOARD AND THE GAMEPAD.");
         else if (binding)
-            snprintf(text, sizeof(text), "%s", sCursor - (page->kind == 3) >= B_COUNT ? "SET EVERY BINDING BACK TO THE DEFAULT." : (BindKind(page) == 1 ? "PRESS ENTER, THEN THE KEY YOU WANT." : "PRESS ENTER, THEN A GAMEPAD BUTTON OR TRIGGER."));
+            snprintf(text, sizeof(text), "%s", sCursor - (page->kind == 3) >= B_COUNT ? "SET EVERY BINDING BACK TO THE DEFAULT." : (BindKind(page) == 1 ? "PRESS ENTER, THEN THE KEY YOU WANT." : PORT_BIND_HINT));
         else
             snprintf(text, sizeof(text), "%s", page->items[sCursor].desc != NULL ? page->items[sCursor].desc : "");
 
@@ -3135,11 +3225,11 @@ static void DrawTabsContent(SDL_Renderer *r, int W, int H, float dt, bool stripO
         if (sCapture >= 0)
             snprintf(text, sizeof(text), "%s", BindKind(page) == 1 ? "PRESS THE NEW KEY NOW. ESC CANCELS." : "PRESS THE NEW BUTTON OR TRIGGER NOW.");
         else if (sCursor < 0)
-            snprintf(text, sizeof(text), "L AND R (OR LEFT AND RIGHT) SWITCH TABS. B GOES BACK.");
+            snprintf(text, sizeof(text), "L AND R (OR LEFT AND RIGHT) SWITCH TABS. " PORT_BACK_BUTTON " GOES BACK.");
         else if (page->kind == 3 && sCursor == 0)
             snprintf(text, sizeof(text), "%s", "LEFT AND RIGHT SWITCH BETWEEN SETTING THE KEYBOARD AND THE GAMEPAD.");
         else if (binding)
-            snprintf(text, sizeof(text), "%s", sCursor - (page->kind == 3) >= B_COUNT ? "SET EVERY BINDING BACK TO THE DEFAULT." : (BindKind(page) == 1 ? "PRESS ENTER, THEN THE KEY YOU WANT." : "PRESS A, THEN A GAMEPAD BUTTON OR TRIGGER."));
+            snprintf(text, sizeof(text), "%s", sCursor - (page->kind == 3) >= B_COUNT ? "SET EVERY BINDING BACK TO THE DEFAULT." : (BindKind(page) == 1 ? "PRESS ENTER, THEN THE KEY YOU WANT." : PORT_BIND_HINT_PAD));
         else
             snprintf(text, sizeof(text), "%s", page->items[sCursor].desc != NULL ? page->items[sCursor].desc : "");
         FillRect(r, 0, dy - 2, W, 34, 6, 14, 40, 200);
@@ -3278,11 +3368,11 @@ static void OpTabsPage(void)
     if (sCapture >= 0)
         snprintf(text, sizeof(text), "%s", BindKind(page) == 1 ? "PRESS THE NEW KEY NOW. ESC CANCELS." : "PRESS THE NEW BUTTON OR TRIGGER NOW.");
     else if (sCursor < 0)
-        snprintf(text, sizeof(text), "L AND R (OR LEFT AND RIGHT) SWITCH TABS. B GOES BACK.");
+        snprintf(text, sizeof(text), "L AND R (OR LEFT AND RIGHT) SWITCH TABS. " PORT_BACK_BUTTON " GOES BACK.");
     else if (page->kind == 3 && sCursor == 0)
         snprintf(text, sizeof(text), "%s", "LEFT AND RIGHT SWITCH BETWEEN SETTING THE KEYBOARD AND THE GAMEPAD.");
     else if (binding)
-        snprintf(text, sizeof(text), "%s", sCursor - (page->kind == 3) >= B_COUNT ? "SET EVERY BINDING BACK TO THE DEFAULT." : (BindKind(page) == 1 ? "PRESS ENTER, THEN THE KEY YOU WANT." : "PRESS A, THEN A GAMEPAD BUTTON OR TRIGGER."));
+        snprintf(text, sizeof(text), "%s", sCursor - (page->kind == 3) >= B_COUNT ? "SET EVERY BINDING BACK TO THE DEFAULT." : (BindKind(page) == 1 ? "PRESS ENTER, THEN THE KEY YOU WANT." : PORT_BIND_HINT_PAD));
     else
         snprintf(text, sizeof(text), "%s", page->items[sCursor].desc != NULL ? page->items[sCursor].desc : "");
     Port_OpUiEnd(sCursor < 0 ? -1 : sCursor - first, text, 0);
@@ -7160,8 +7250,13 @@ void Port_DrawUI(SDL_Renderer *r)
     }
 
     if (gPortOptions.showFps) {
-        char text[24];
+        char text[48];
+#ifdef __vita__
+        extern int gPortWorkTime, gPortDrawTime;
+        snprintf(text, sizeof(text), "%d FPS  %d.%d MS  DRAW %d.%d", sFps, gPortWorkTime / 10, gPortWorkTime % 10, gPortDrawTime / 10, gPortDrawTime % 10);
+#else
         snprintf(text, sizeof(text), "%d FPS", sFps);
+#endif
         DrawText(r, DISPLAY_WIDTH - TextWidth(text) - 6, 4, text, 255, 255, 255);
     }
 

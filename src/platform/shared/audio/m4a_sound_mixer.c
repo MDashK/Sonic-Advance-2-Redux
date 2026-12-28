@@ -6,6 +6,7 @@
 #include "platform/platform.h"
 #include "platform/shared/audio/cgb_audio.h"
 #include "platform/port_options.h"
+#include "platform/port_vita.h"
 
 static inline void GenerateAudio(struct SoundMixerState *mixer, struct MixerSource *chan, struct WaveData *wav, fixed8_24 *pcmBuffer,
                                  u16 samplesPerFrame, float sampleRateReciprocal);
@@ -958,5 +959,9 @@ void m4aSoundVSync(void)
         Platform_QueueAudio(audioBuffer, samplesPerFrame * sizeof(s16));
         if ((s8)(--mixer->dmaCounter) <= 0)
             mixer->dmaCounter = mixer->framesPerDmaCycle;
+#ifdef __vita__
+        if (gPortSoundBlock != 0)
+            mixer->samplesPerFrame = gPortSoundBlock; // before SoundMain fills the next block
+#endif
     }
 }

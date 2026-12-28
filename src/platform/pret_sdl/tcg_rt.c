@@ -10,6 +10,9 @@
 #include "lib/agb_flash/flash_internal.h"
 #define TCG_TYPES_DEFINED
 #include "platform/tcg_rt.h"
+#ifdef __vita__
+#include "platform/port_vita.h"
+#endif
 
 extern void VBlankIntrWait(void);
 extern void Platform_StoreSaveFile(void);
@@ -23,11 +26,12 @@ static const u8 sTcgImage[] = INCBIN_U8("chao_garden/data/rom_data.bin");
 #endif
 
 u32 gTcgR[16];
-u8 gTcgEwram[TCG_EWRAM_SIZE];
-u8 gTcgIwram[TCG_IWRAM_SIZE];
+// aligned: the compiler may read or write neighbouring words with one instruction, which ARM only allows on aligned addresses
+u8 gTcgEwram[TCG_EWRAM_SIZE] __attribute__((aligned(8)));
+u8 gTcgIwram[TCG_IWRAM_SIZE] __attribute__((aligned(8)));
 
-static u8 sIo[0x400];  // the program's I/O registers, GBA layout
-static u8 sOam[0x400]; // the program's OAM, GBA layout
+static u8 sIo[0x400] __attribute__((aligned(8)));  // the program's I/O registers, GBA layout
+static u8 sOam[0x400] __attribute__((aligned(8))); // the program's OAM, GBA layout
 
 static jmp_buf sExit;
 static u32 sPolls;
@@ -272,6 +276,14 @@ static void StartFifo(int ch)
 
 #define TCG_OUT_RATE 48000
 #define TCG_OUT_PER_FRAME (TCG_OUT_RATE / 60)
+#ifdef __vita__
+// the screen and the sound chip of the Vita have clocks of their own (see Vita_SoundBlock)
+#define TCG_OUT_MAX   832
+#define TCG_OUT_COUNT ((gPortSoundBlock > 0 && gPortSoundBlock <= TCG_OUT_MAX) ? gPortSoundBlock : TCG_OUT_PER_FRAME)
+#else
+#define TCG_OUT_MAX   TCG_OUT_PER_FRAME
+#define TCG_OUT_COUNT TCG_OUT_PER_FRAME
+#endif
 
 
 // The GB sound channels (two squares, wave, noise), driven by the garden's writes to their registers
@@ -418,6 +430,18 @@ static void PsgSequencer(void)
     sSeqStep = (sSeqStep + 1) & 7;
 }
 
+// how far a tone or wave channel moves on in one sample; base: its frequency at the highest setting
+static u32 PsgStep(int c, u32 base)
+{
+    static u32 sStep[3], sDiv[3];
+    u32 div = 2048 - (sCh[c].freq & 0x7FF); // never 0
+    if (div != sDiv[c]) {
+        sDiv[c] = div;
+        sStep[c] = (u32)((u64)(base / div) * 65536 / TCG_OUT_RATE);
+    }
+    return sStep[c];
+}
+
 // this sample of each channel, -15..15
 static void PsgSample(int out[4])
 {
@@ -427,23 +451,22 @@ static void PsgSample(int out[4])
         out[c] = 0;
     for (c = 0; c < 2; c++)
         if (sCh[c].on) {
-            u32 hz = 131072 / (2048 - (sCh[c].freq & 0x7FF));
             out[c] = ((sCh[c].pos >> 13) & 7) < sDuty[sCh[c].duty] ? sCh[c].vol : -sCh[c].vol;
-            sCh[c].pos += (u32)((u64)hz * 65536 / TCG_OUT_RATE);
+            sCh[c].pos += PsgStep(c, 131072);
         }
     if (sCh[2].on) {
         static const u8 sShift[4] = { 8, 0, 1, 2 };
         u32 steps = sWaveDim ? 64 : 32;
-        u32 hz = 2097152 / (2048 - (sCh[2].freq & 0x7FF)); // samples per second
-        u32 i = (sCh[2].pos >> 16) % steps;
+        u32 i = (sCh[2].pos >> 16) & (steps - 1);
         int bank = sWaveDim ? (int)(i >> 5) ^ sWaveBank : sWaveBank;
         int n = (sWave[bank][(i & 31) >> 1] >> ((i & 1) ? 0 : 4)) & 15;
         int v = (n - 8) * 2;
         out[2] = sWaveForce75 ? v * 3 / 4 : (sShift[sWaveVolCode] == 8 ? 0 : v >> sShift[sWaveVolCode]);
-        sCh[2].pos += (u32)((u64)hz * 65536 / TCG_OUT_RATE);
+        sCh[2].pos += PsgStep(2, 2097152); // samples per second
     }
     if (sCh[3].on) {
-        u32 hz = (sCh[3].ratio ? 524288 / sCh[3].ratio : 1048576) >> (sCh[3].shift + 1);
+        static const u32 sBase[8] = { 1048576, 524288, 524288 / 2, 524288 / 3, 524288 / 4, 524288 / 5, 524288 / 6, 524288 / 7 };
+        u32 hz = sBase[sCh[3].ratio] >> (sCh[3].shift + 1);
         sCh[3].noiseAcc += hz;
         while (sCh[3].noiseAcc >= TCG_OUT_RATE) {
             u16 bit = (sCh[3].lfsr ^ (sCh[3].lfsr >> 1)) & 1;
@@ -491,15 +514,21 @@ static void PsgRender(s32 *left, s32 *right, int count)
 static u32 sFrame;
 static void PlaySound(void)
 {
-    static s16 sOut[TCG_OUT_PER_FRAME * 2];
-    static s32 sPsg[2][TCG_OUT_PER_FRAME];
+    static s16 sOut[TCG_OUT_MAX * 2];
+    static s32 sPsg[2][TCG_OUT_MAX];
     u32 info = tcg_rd32(0x03007FF0);
     s32 n = 0;
     int k, side, haveDma;
+    const int count = TCG_OUT_COUNT;
     u32 buf[2] = { 0, 0 };
     u16 cnth = IO16(0x82);
+    static u32 sPos[TCG_OUT_MAX]; // where each output sample is in the frame's samples, in 1/256
+    static s32 sPosN, sPosCount;
+#if PORT_HAS_OPTIONS
+    const s32 volume = Port_VolumeQ8();
+#endif
 
-    PsgRender(sPsg[0], sPsg[1], TCG_OUT_PER_FRAME);
+    PsgRender(sPsg[0], sPsg[1], count);
     // The garden's m4a uses 4 of the 12 sample channels its mixer has, so sound effects took notes away
     // from the music. Let it use all of them.
     if ((info >> 24) == 3 && tcg_rd32(info) - 0x68736D53u <= 1 && tcg_rd8(info + 6) < 12)
@@ -516,6 +545,12 @@ static void PlaySound(void)
         buf[0] = info + 0x350 + (u32)(seg * n); // FIFO A (DMA 1)
         buf[1] = buf[0] + 0x630;                // FIFO B (DMA 2)
     }
+    if (haveDma && (sPosN != n || sPosCount != count)) {
+        sPosN = n;
+        sPosCount = count;
+        for (k = 0; k < count; k++)
+            sPos[k] = (u32)k * (u32)n * 256 / (u32)count;
+    }
     for (side = 0; side < 2; side++) { // left, right
         s16 *o = sOut + side;
         // SOUNDCNT_H: FIFO A to the right (bit 8) or left (bit 9), FIFO B bits 12 and 13; bits 2 and 3 full volume
@@ -524,11 +559,11 @@ static void PlaySound(void)
         use[1] = (cnth >> (side ? 12 : 13)) & 1;
         full[0] = (cnth >> 2) & 1;
         full[1] = (cnth >> 3) & 1;
-        for (k = 0; k < TCG_OUT_PER_FRAME; k++) {
+        for (k = 0; k < count; k++) {
             s32 v = sPsg[side][k];
             int q;
             if (haveDma) {
-                u32 pos = (u32)k * (u32)n * 256 / TCG_OUT_PER_FRAME;
+                u32 pos = sPos[k];
                 u32 i = pos >> 8, f = pos & 255, j = i + 1 < (u32)n ? i + 1 : i;
                 for (q = 0; q < 2; q++)
                     if (use[q]) {
@@ -538,7 +573,7 @@ static void PlaySound(void)
             }
             v *= 80; // a little under the GBA's full level, closer to the main game's volume
 #if PORT_HAS_OPTIONS
-            v = v * Port_VolumeQ8() >> 8;
+            v = v * volume >> 8;
 #endif
             if (v > 32767)
                 v = 32767;
@@ -547,7 +582,7 @@ static void PlaySound(void)
             o[k * 2] = (s16)v;
         }
     }
-    Platform_QueueAudio(sOut, sizeof(sOut));
+    Platform_QueueAudio(sOut, (u32)count * 2 * sizeof(s16));
 }
 
 static void RunDma(int ch)
@@ -868,7 +903,7 @@ static void Interrupt(u32 flag)
 // image, the status panel moves to the right edge at full height, and the cursor and the chao may use
 // all of it (their limits are raised in the translated code, see emit.py).
 
-extern int (*gPortTcgBgPix)(unsigned layer, int x, int y);
+extern void (*gPortTcgBgLine)(unsigned layer, int y, int x0, int x1, u8 *out);
 extern u8 gPortWideScreen;
 
 #define TCG_OX       ((DISPLAY_WIDTH - 240) / 2)
@@ -886,6 +921,7 @@ static int sBottomBg;
 static int sPatchP; // size of that patch (0: none)
 static u8 sPatch[32][32];
 static u32 sPatchKey;
+static u8 sPatchStale = 1; // look for it again whatever the key says
 static u8 sRowOnField[3][160]; // BG0..BG2 rows with something left of the panel: a box over the field
 // The chao's speech bubble can't follow it past the GBA screen's width: there it is moved over, so its
 // tail points at the chao again.
@@ -992,11 +1028,142 @@ static int Reflect(int v, int n)
     return v < n ? v : p - 1 - v;
 }
 
-// palette index of a background pixel at a point of the garden's own 240x160 picture, -1 if clear
 static int BgSample(unsigned bg, int px, int py);
 
+// The backgrounds as they are on the garden's own 240x160 picture (palette indexes, 0: clear). Finding out what is on the
+// screen and drawing it looks at every pixel several times. A picture is only decoded again when something it is made
+// of has changed.
+static u8 sPic[4][160][240] __attribute__((aligned(8)));
+static u8 sPicReady[4];
+static u32 sPicSerial[4]; // counts how often each one was decoded: what was worked out from it stays valid as long as it is the same
+static u16 sTwoPix[16][256]; // the two pixels in a byte of a 16-colour tile, for each palette
+
+static void MakeTwoPix(void)
+{
+    int bank, k;
+    for (bank = 0; bank < 16; bank++)
+        for (k = 0; k < 256; k++)
+            sTwoPix[bank][k] = (u16)(((k & 15) ? bank * 16 + (k & 15) : 0) | (((k >> 4) ? bank * 16 + (k >> 4) : 0) << 8));
+}
+
+// n pixels of a row of a background's whole map, 0 where it is clear: the same as BgSample() one by one. Returns which 2 KB
+// blocks of the video memory they came from. The Vita's painting threads call it at the same time.
+static u32 BgRun(unsigned bg, int px, int py, int n, u8 *out)
+{
+    const u8 *vram = (const u8 *)VRAM;
+    const u16 cnt = IO16(0x08 + bg * 2);
+    const int size = cnt >> 14, w = (size & 1) ? 512 : 256, h = (size & 2) ? 512 : 256, full = cnt & 0x80;
+    const u32 tiles = ((cnt >> 2) & 3) * 0x4000;
+    u32 map = ((cnt >> 8) & 31) * 0x800, blocks = 0;
+    int ty, fy;
+
+    py &= h - 1;
+    ty = py >> 3;
+    fy = py & 7;
+    map += (u32)((ty >> 5) * (w == 512 ? 2 : 1)) * 0x800 + (u32)(ty & 31) * 64;
+    px &= w - 1;
+    while (n > 0) {
+        const int tx = px >> 3, first = px & 7, count = 8 - first < n ? 8 - first : n;
+        const u32 mo = map + (u32)(tx >> 5) * 0x800 + (u32)(tx & 31) * 2;
+        const u16 e = mo + 1 < 0x10000 ? *(const u16 *)&vram[mo] : 0;
+        const int line = (e & 0x800) ? 7 - fy : fy;
+        const u32 to = tiles + (full ? (u32)(e & 0x3FF) * 64 + (u32)line * 8 : (u32)(e & 0x3FF) * 32 + (u32)line * 4);
+        u32 pix[2] = { 0, 0 }; // the tile's 8 pixels in this row
+
+        // tiles start at a multiple of 32, so a row is all inside or all outside
+        if (mo + 1 < 0x10000 && to < 0x10000) {
+            blocks |= (1u << (mo >> 11)) | (1u << (to >> 11));
+            if (full) {
+                memcpy(pix, &vram[to], 8);
+                if (e & 0x400) {
+                    u32 left = __builtin_bswap32(pix[1]);
+                    pix[1] = __builtin_bswap32(pix[0]);
+                    pix[0] = left;
+                }
+            } else {
+                u32 four;
+                memcpy(&four, &vram[to], 4);
+                if (four != 0) {
+                    const u16 *two = sTwoPix[e >> 12];
+                    pix[0] = two[four & 255] | ((u32)two[(four >> 8) & 255] << 16);
+                    pix[1] = two[(four >> 16) & 255] | ((u32)two[four >> 24] << 16);
+                    if (e & 0x400) {
+                        u32 left = __builtin_bswap32(pix[1]);
+                        pix[1] = __builtin_bswap32(pix[0]);
+                        pix[0] = left;
+                    }
+                }
+            }
+        }
+        if (count == 8)
+            memcpy(out, pix, 8);
+        else
+            memcpy(out, (const u8 *)pix + first, (size_t)count);
+        out += count;
+        px = (px + count) & (w - 1);
+        n -= count;
+    }
+    return blocks;
+}
+
+static void DecodePictures(void)
+{
+    static u8 sVramWas[0x10000] __attribute__((aligned(8)));
+    static u32 sBlocks[4]; // what each picture is made of
+    static u16 sRegs[4][3];
+    const u8 *vram = (const u8 *)VRAM;
+    u32 changed = 0;
+    int bg, y, k;
+    for (k = 0; k < 32; k++)
+        if (memcmp(&sVramWas[k * 0x800], &vram[k * 0x800], 0x800) != 0) {
+            memcpy(&sVramWas[k * 0x800], &vram[k * 0x800], 0x800);
+            changed |= 1u << k;
+        }
+    for (bg = 0; bg < 4; bg++) {
+        const u16 cnt = IO16(0x08 + bg * 2), x0 = IO16(0x10 + bg * 4) & 0x1FF, y0 = IO16(0x12 + bg * 4) & 0x1FF;
+        const int was = sPicReady[bg];
+        sPicReady[bg] = (IO16(0x00) >> (8 + bg)) & 1;
+        if (!sPicReady[bg] || (was && cnt == sRegs[bg][0] && x0 == sRegs[bg][1] && y0 == sRegs[bg][2] && !(sBlocks[bg] & changed)))
+            continue;
+        sRegs[bg][0] = cnt, sRegs[bg][1] = x0, sRegs[bg][2] = y0;
+        sPicSerial[bg]++;
+        sBlocks[bg] = 0;
+        for (y = 0; y < 160; y++)
+            sBlocks[bg] |= BgRun((unsigned)bg, x0, y + y0, 240, sPic[bg][y]);
+    }
+}
+
+// The first and the last pixel that isn't clear in each row of BG0 and BG1, left of `right` (first: -1 if there is none)
+static s16 sRowFirst[2][160], sRowLast[2][160];
+static void FindRowEnds(int l, int right)
+{
+    static u32 sSerial[2];
+    static int sRight[2];
+    int x, y;
+    if (sSerial[l] == sPicSerial[l] && sRight[l] == right)
+        return;
+    sSerial[l] = sPicSerial[l];
+    sRight[l] = right;
+    for (y = 0; y < 160; y++) {
+        const u8 *row = sPic[l][y];
+        for (x = 0; x < right && !row[x]; x++)
+            ;
+        if (x == right) {
+            sRowFirst[l][y] = sRowLast[l][y] = -1;
+            continue;
+        }
+        sRowFirst[l][y] = (s16)x;
+        for (x = right - 1; !row[x]; x--)
+            ;
+        sRowLast[l][y] = (s16)x;
+    }
+}
+
+// palette index of a background pixel at a point of the garden's own 240x160 picture, -1 if clear
 static int BgPixel(unsigned bg, int lx, int ly)
 {
+    if (sPicReady[bg] && (unsigned)lx < 240 && (unsigned)ly < 160)
+        return sPic[bg][ly][lx] ? sPic[bg][ly][lx] : -1;
     return BgSample(bg, lx + (IO16(0x10 + bg * 4) & 0x1FF), ly + (IO16(0x12 + bg * 4) & 0x1FF));
 }
 
@@ -1041,27 +1208,24 @@ static int BgSample(unsigned bg, int px, int py)
     }
 }
 
-static int TcgBgPix(unsigned layer, int x, int y)
+// The part of the garden's field that the GBA doesn't show (right of its picture and under it), without the added scenery.
+// Made again only when the field or its colours change.
+static u8 sGrown[DISPLAY_HEIGHT][PANEL_SX];
+
+static void BuildGrown(void)
 {
-    int lx, ly;
-    if (sGardenLayout) {
-        if (layer == 3) { // field
-            int fy, v, k;
-            if (x >= PANEL_SX)
-                return -1;
-            if (sGardenOn && x >= GARDEN_ADD_X && x < GARDEN_ADD_X + GARDEN_ADD_W && y >= GARDEN_ADD_Y && y < GARDEN_ADD_Y + GARDEN_ADD_H) {
-                int c = sFlowerLayer[y - GARDEN_ADD_Y][x - GARDEN_ADD_X];
-                if (!c)
-                    c = sGardenAddPix[y - GARDEN_ADD_Y][x - GARDEN_ADD_X];
-                if (c)
-                    return sGardenSlot[c - 1];
-            }
-            if (x < FIELD_W && y < 160)
-                return BgPixel(3, x, y);
-            fy = Reflect(y, 160);
+    static u8 moved[MAX_DECOR]; // the clumps whose copy moves
+    int count = 0, x, y, k;
+    for (k = 1; k <= sDecorCount; k++)
+        if (sDecorShift[k])
+            moved[count++] = (u8)k;
+    for (y = 0; y < DISPLAY_HEIGHT; y++)
+        for (x = y < 160 ? FIELD_W : 0; x < PANEL_SX; x++) {
+            int fy = Reflect(y, 160), v;
             if (x < FIELD_W) { // below the original field: the pond carries on down
                 v = sField[fy][x];
             } else {
+                int fx = Reflect(x, FIELD_W), c = sDecor[fy][fx];
                 v = -1;
                 if (y < 160 && x < FIELD_W + sDirtW[y]) {
                     int d = x - FIELD_W, src = sDirtL[y] + sDirtW[y] - 1 - d;
@@ -1070,15 +1234,14 @@ static int TcgBgPix(unsigned layer, int x, int y)
                     else if (src >= 0 && sKind[y][src] == KIND_DIRT)
                         v = sField[y][src];
                 }
-                for (k = 0; v < 0 && k <= sDecorCount; k++) { // k == 0: the clumps that stay put
-                    int sx = x - (k ? sDecorShift[k] : 0), fx, c;
-                    if (k && !sDecorShift[k])
-                        continue;
+                if (v < 0 && c && !sDecorShift[c]) // the clumps that stay put
+                    v = sField[fy][fx];
+                for (k = 0; v < 0 && k < count; k++) {
+                    int sx = x - sDecorShift[moved[k]];
                     if (sx < FIELD_W)
                         continue;
                     fx = Reflect(sx, FIELD_W);
-                    c = sDecor[fy][fx];
-                    if (c && (k ? c == k : !sDecorShift[c]))
+                    if (sDecor[fy][fx] == moved[k])
                         v = sField[fy][fx];
                 }
                 if (v < 0)
@@ -1086,142 +1249,261 @@ static int TcgBgPix(unsigned layer, int x, int y)
             }
             if (v == sGrass0 || v == sGrass1)
                 v = sField[GRASS_Y + ((y - GRASS_Y) & 15)][GRASS_X + ((x - GRASS_X) & 15)];
-            return v ? v : -1;
+            sGrown[y][x] = (u8)v;
         }
-        ly = y - PANEL_DY;
-        if (layer == 2) { // status panel, extended with its own blank rows
-            if (x < PANEL_SX)
-                return -1;
-            if (ly < 0 || ly >= 160)
-                ly = ((ly % 4) + 4) % 4;
-            return BgPixel(2, x - PANEL_DX, ly);
+}
+
+// One line of a background while it is put together: only x0..x1-1 is wanted
+typedef struct {
+    u8 *out; // for x0
+    int x0, x1;
+} Line;
+
+// src[0] goes to x, up to x + n - 1
+static void Put(const Line *l, int x, int n, const u8 *src)
+{
+    int a = x > l->x0 ? x : l->x0, b = x + n < l->x1 ? x + n : l->x1;
+    if (a < b)
+        memcpy(l->out + (a - l->x0), src + (a - x), (size_t)(b - a));
+}
+
+// the same, but only its pixels that aren't clear
+static void PutOver(const Line *l, int x, int n, const u8 *src)
+{
+    int a = x > l->x0 ? x : l->x0, b = x + n < l->x1 ? x + n : l->x1;
+    for (; a < b; a++)
+        if (src[a - x])
+            l->out[a - l->x0] = src[a - x];
+}
+
+// a part of a picture's row, from sx0 to sx1, moved right by shift
+static void PutPart(const Line *l, const u8 *row, int sx0, int sx1, int shift)
+{
+    if (sx0 <= sx1)
+        Put(l, sx0 + shift, sx1 - sx0 + 1, row + sx0);
+}
+
+static void GardenLine(unsigned layer, int y, const Line *l)
+{
+    int ly = y - PANEL_DY, k;
+    const u8 *row;
+    if (layer == 3) { // field
+        Put(l, 0, PANEL_SX, sGrown[y]);
+        if (y < 160)
+            Put(l, 0, FIELD_W, sPic[3][y]);
+        if (sGardenOn && y >= GARDEN_ADD_Y && y < GARDEN_ADD_Y + GARDEN_ADD_H) {
+            const u8 *flowers = sFlowerLayer[y - GARDEN_ADD_Y], *add = sGardenAddPix[y - GARDEN_ADD_Y];
+            int a = l->x0 > GARDEN_ADD_X ? l->x0 : GARDEN_ADD_X;
+            int b = l->x1 < GARDEN_ADD_X + GARDEN_ADD_W ? l->x1 : GARDEN_ADD_X + GARDEN_ADD_W;
+            for (; a < b; a++) {
+                int c = flowers[a - GARDEN_ADD_X];
+                if (!c)
+                    c = add[a - GARDEN_ADD_X];
+                if (c)
+                    l->out[a - l->x0] = sGardenSlot[c - 1];
+            }
         }
-        // boxes over the field stay where they are, text on the panel moves with it
-        if (x >= PANEL_SX && ly >= 0 && ly < 160 && !sRowOnField[layer & 1][ly]) {
-            int v = BgPixel(layer, x - PANEL_DX, ly);
-            if (v > 0)
-                return v;
-        }
-        if (sBubShift && y >= sBubY0 && y <= sBubY1) {
-            int sx = x - sBubShift;
-            return (sx >= sBubX0 && sx <= sBubX1 && sRowOnField[layer & 1][y]) ? BgPixel(layer, sx, y) : -1;
-        }
-        if (sBoxShift && y >= sBoxY0 && y <= sBoxY1) {
-            int sx = x - sBoxShift;
-            return (sx >= sBoxX0 && sx <= sBoxX1 && sRowOnField[layer & 1][y]) ? BgPixel(layer, sx, y) : -1;
-        }
-        if (x < 240 && y < 160 && sRowOnField[layer & 1][y])
-            return BgPixel(layer, x, y);
-        return -1;
+        return;
     }
-    if (sPanelLayout) {
-        ly = y - TCG_OY;
-        if (layer == 3) {
-            if (x >= MG_PANEL_SX)
-                return -1;
-            lx = x - MG_FIELD_OX;
-            if (sTallBg3) {
-                int row = ly + (IO16(0x1E) & 0x1FF), col = lx;
-                if (sHouseOn) {
-                    int hx = col + (IO16(0x1C) & 0x1FF) + HOUSE_W + 3, hy = row - (sTallH - HOUSE_H);
-                    int vx = hx - VANILLA_X, vy = hy - VANILLA_Y;
-                    if (vx >= 0 && vx < VANILLA_W && vy >= 0 && vy < VANILLA_H && sVanillaPix[sVanillaFrame][vy][vx])
-                        return sHouseSlot[sVanillaPix[sVanillaFrame][vy][vx] - 1];
-                    if (hx >= 0 && hx < HOUSE_W && hy >= 0 && hy < HOUSE_H && sHousePix[hy][hx])
-                        return sHouseSlot[sHousePix[hy][hx] - 1];
-                }
-                if (sHouseOn) {
-                    int c;
-                    for (c = 0; c < sCloudCount * 2; c++) {
-                        int cx = c & 1 ? 31 - (x - sCloudX[c >> 1]) : x - sCloudOX[c >> 1];
-                        int cy = y - sCloudY[c >> 1] - (c & 1 ? CLOUD_DY : 0);
-                        if (cx >= 0 && cx < 32 && cy >= 0 && cy < 32) {
-                            const u8 *t = (const u8 *)VRAM + 0x10000 + (CLOUD_TILE + (cy >> 3) * 4 + (cx >> 3)) * 32;
-                            int v = t[(cy & 7) * 4 + ((cx & 7) >> 1)];
-                            v = (cx & 1) ? v >> 4 : v & 15;
-                            if (v)
-                                return sHouseSlot[HOUSE_COLORS + v - 1];
-                        }
-                    }
-                }
-                if ((row < 0 || col < 0) && sStarsReady && row < sTallH) {
-                    int mrow = row < 0 ? -1 - row : row;
-                    if (sSkyRow[mrow]) {
-                        int cx = col >= 0 ? col / STAR_CELLW : -1 - (-1 - col) / STAR_CELLW;
-                        int cy = row >= 0 ? row / STAR_CELLH : -1 - (-1 - row) / STAR_CELLH;
-                        u32 h = (u32)(cx * 73856093) ^ (u32)(cy * 19349663);
-                        h ^= h >> 13;
-                        h *= 0x5BD1E995u;
-                        if (sStarCount && h % 10 < 6) {
-                            int st = (h >> 4) % sStarCount;
-                            int sx = col - cx * STAR_CELLW - 2 - (int)((h >> 8) % (STAR_CELLW - STAR_SZ - 4));
-                            int sy = row - cy * STAR_CELLH - 2 - (int)((h >> 16) % (STAR_CELLH - STAR_SZ - 4));
-                            if (sx >= 0 && sx < sStarW[st] && sy >= 0 && sy < sStarH[st] && sStarPix[st][sy][sx])
-                                return sStarPix[st][sy][sx];
-                        }
-                        return sSkyColor[mrow] ? sSkyColor[mrow] : -1;
-                    }
-                }
-                if (row >= sTallH) // below the picture: grass
-                    return BgSample(3, RING_GRASS_X + ((lx - RING_GRASS_X) & 15), RING_GRASS_Y + ((row - RING_GRASS_Y) & 15));
-                if (row < 0)
-                    row = -1 - row; // above it: its top, mirrored (night sky)
-                if (col < 0 && col >= -12)
-                    col = -1 - col; // the bush the GBA screen cut off at the picture's edge, completed
-                else if (col < 0)
-                    col = RING_STRIP_X + Reflect(-13 - col, RING_STRIP_W);
-                else if (col >= sPanelLX)
-                    col = sPanelLX - 1;
-                return BgSample(3, col + (IO16(0x1C) & 0x1FF), row);
-            }
-            if (sCellOn && lx >= -CELL_SZ && lx < (FIELD_COLS + 1) * CELL_SZ && ly >= -CELL_SZ && ly < (FIELD_ROWS + 1) * CELL_SZ
-                && (lx < 0 || lx >= FIELD_COLS * CELL_SZ) != (ly < 0 || ly >= FIELD_ROWS * CELL_SZ)) {
-                int v = BgPixel(3, ((lx % 32) + 32) % 32, ((ly % 32) + 32) % 32), k;
-                for (k = 0; v > 0 && k < 3; k++)
-                    if ((((const u16 *)PLTT)[v] & 0x7FFF) == sCellBlue[k])
-                        return sCellSlot[k];
-                return v;
-            }
-            if (lx >= 0 && lx < sPanelLX && ly >= 0 && ly < 160)
-                return BgPixel(3, lx, ly);
-            return BgPixel(3, ((lx % 32) + 32) % 32, ((ly % 32) + 32) % 32); // the grid's outer cells
-        }
-        if (layer == 2 && x >= MG_PANEL_SX) {
-            int py = ly;
-            if (py < 0 || py >= 160)
-                py = sBandY0 + (((py - sBandY0) % 16) + 16) % 16;
-            return BgPixel(2, x - MG_PANEL_DX, py);
-        }
+    if (layer == 2) { // status panel, extended with its own blank rows
         if (ly < 0 || ly >= 160)
-            return -1;
-        if (x >= MG_PANEL_SX && !sRowOnField[layer][ly]) { // text written on the panel
-            int v = BgPixel(layer, x - MG_PANEL_DX, ly);
-            if (v > 0)
-                return v;
+            ly = ((ly % 4) + 4) % 4;
+        Put(l, PANEL_SX, PANEL_W, sPic[2][ly] + PANEL_LX);
+        return;
+    }
+    // boxes over the field stay where they are, text on the panel moves with it
+    if (y < 160 && sRowOnField[layer][y]) {
+        row = sPic[layer][y];
+        if (sBubShift && y >= sBubY0 && y <= sBubY1)
+            PutPart(l, row, sBubX0, sBubX1, sBubShift);
+        else if (sBoxShift && y >= sBoxY0 && y <= sBoxY1)
+            PutPart(l, row, sBoxX0, sBoxX1, sBoxShift);
+        else
+            Put(l, 0, 240, row);
+    }
+    k = ly >= 0 && ly < 160 && !sRowOnField[layer][ly];
+    if (k)
+        PutOver(l, PANEL_SX, PANEL_W, sPic[layer][ly] + PANEL_LX);
+}
+
+// the ring game's tall picture
+static void TallLine(int y, const Line *full)
+{
+    static const int border = 12; // the bush the GBA screen cut off at the picture's edge, completed
+    const int ox = MG_FIELD_OX, sx = IO16(0x1C) & 0x1FF, row = y - TCG_OY + (IO16(0x1E) & 0x1FF);
+    const int mrow = row < 0 ? -1 - row : row; // above the picture: its top, mirrored (night sky)
+    Line part = *full;
+    const Line *l = &part;
+    u8 pic[256];
+    int col, c, i;
+
+    if (part.x1 > MG_PANEL_SX)
+        part.x1 = MG_PANEL_SX;
+    if (row >= sTallH) { // below the picture: grass
+        u8 grass[16];
+        BgRun(3, RING_GRASS_X, RING_GRASS_Y + ((row - RING_GRASS_Y) & 15), 16, grass);
+        for (i = l->x0; i < l->x1; i++)
+            l->out[i - l->x0] = grass[(i - ox - RING_GRASS_X) & 15];
+    } else {
+        int sky = sStarsReady && sSkyRow[mrow]; // continued by plain sky with stars instead of mirroring it
+        int from = sky && row < 0 ? sPanelLX : 0; // the first column that comes from the picture itself
+        BgRun(3, sx, mrow, sPanelLX, pic);
+        PutPart(l, pic, from, sPanelLX - 1, ox);
+        if (sky) {
+            const int first = l->x0 - ox, last = (l->x1 - ox < from ? l->x1 - ox : from) - 1;
+            const int cy = row >= 0 ? row / STAR_CELLH : -1 - (-1 - row) / STAR_CELLH;
+            int cx;
+            if (first <= last)
+                memset(l->out, sSkyColor[mrow], (size_t)(last - first + 1));
+            for (cx = first >= 0 ? first / STAR_CELLW : -1 - (-1 - first) / STAR_CELLW; sStarCount && cx * STAR_CELLW <= last; cx++) {
+                u32 h = (u32)(cx * 73856093) ^ (u32)(cy * 19349663);
+                int st, x, sy;
+                h ^= h >> 13;
+                h *= 0x5BD1E995u;
+                if (h % 10 >= 6)
+                    continue;
+                st = (h >> 4) % sStarCount;
+                x = cx * STAR_CELLW + 2 + (int)((h >> 8) % (STAR_CELLW - STAR_SZ - 4));
+                sy = row - cy * STAR_CELLH - 2 - (int)((h >> 16) % (STAR_CELLH - STAR_SZ - 4));
+                if (sy < 0 || sy >= sStarH[st])
+                    continue;
+                for (i = 0; i < sStarW[st]; i++)
+                    if (x + i >= first && x + i <= last && sStarPix[st][sy][i])
+                        l->out[x + i - first] = sStarPix[st][sy][i];
+            }
+        } else {
+            for (i = l->x0; i < l->x1 && i < ox; i++) {
+                col = i - ox;
+                l->out[i - l->x0] = pic[col >= -border ? -1 - col : RING_STRIP_X + Reflect(-border - 1 - col, RING_STRIP_W)];
+            }
         }
-        lx = x - MG_FIELD_OX;
+    }
+    if (!sHouseOn)
+        return;
+    for (c = sCloudCount * 2 - 1; c >= 0; c--) { // the first ones are in front
+        int cy = y - sCloudY[c >> 1] - (c & 1 ? CLOUD_DY : 0), left = c & 1 ? sCloudX[c >> 1] : sCloudOX[c >> 1];
+        if (cy < 0 || cy >= 32)
+            continue;
+        for (i = 0; i < 32; i++) {
+            int cx = c & 1 ? 31 - i : i, x = left + i, v;
+            if (x < l->x0 || x >= l->x1)
+                continue;
+            v = ((const u8 *)VRAM)[0x10000 + (CLOUD_TILE + (cy >> 3) * 4 + (cx >> 3)) * 32 + (cy & 7) * 4 + ((cx & 7) >> 1)];
+            v = (cx & 1) ? v >> 4 : v & 15;
+            if (v)
+                l->out[x - l->x0] = sHouseSlot[HOUSE_COLORS + v - 1];
+        }
+    }
+    {
+        int hy = row - (sTallH - HOUSE_H), hx0 = ox - sx - HOUSE_W - 3; // where its left edge is on the screen
+        if (hy < 0 || hy >= HOUSE_H)
+            return;
+        for (i = 0; i < HOUSE_W; i++) {
+            int x = hx0 + i, v = sHousePix[hy][i];
+            if (hy >= VANILLA_Y && hy < VANILLA_Y + VANILLA_H && i >= VANILLA_X && i < VANILLA_X + VANILLA_W
+                && sVanillaPix[sVanillaFrame][hy - VANILLA_Y][i - VANILLA_X])
+                v = sVanillaPix[sVanillaFrame][hy - VANILLA_Y][i - VANILLA_X];
+            if (v && x >= l->x0 && x < l->x1)
+                l->out[x - l->x0] = sHouseSlot[v - 1];
+        }
+    }
+}
+
+// the memory game's grid of cells, which goes on past the GBA's screen
+static void CellLine(int y, const Line *l)
+{
+    const int ox = MG_FIELD_OX, ly = y - TCG_OY, right = l->x1 < MG_PANEL_SX ? l->x1 : MG_PANEL_SX;
+    const u8 *cell = sPic[3][((ly % 32) + 32) % 32];
+    const int inside = ly >= 0 && ly < 160;
+    int x, k;
+    u8 ring[32];
+
+    for (x = 0; x < 32; x++) {
+        ring[x] = cell[x];
+        for (k = 0; cell[x] && k < 3; k++)
+            if ((((const u16 *)PLTT)[cell[x]] & 0x7FFF) == sCellBlue[k]) {
+                ring[x] = sCellSlot[k];
+                break;
+            }
+    }
+    for (x = l->x0; x < right; x++)
+        l->out[x - l->x0] = cell[(x - ox) & 31];
+    if (inside)
+        PutPart(l, sPic[3][ly], 0, sPanelLX - 1, ox);
+    if (sCellOn && ly >= -CELL_SZ && ly < (FIELD_ROWS + 1) * CELL_SZ) {
+        // the ring around the field: beside it on its own rows, above and below it on its own columns
+        for (x = l->x0; x < right; x++) {
+            int lx = x - ox;
+            if (lx >= -CELL_SZ && lx < (FIELD_COLS + 1) * CELL_SZ && (lx < 0 || lx >= FIELD_COLS * CELL_SZ) == inside)
+                l->out[x - l->x0] = ring[lx & 31];
+        }
+    }
+}
+
+static void PanelLine(unsigned layer, int y, const Line *l)
+{
+    const int ly = y - TCG_OY, ox = MG_FIELD_OX, panel = MG_PANEL_SX;
+    if (layer == 3) {
+        if (sTallBg3)
+            TallLine(y, l);
+        else
+            CellLine(y, l);
+        return;
+    }
+    if (ly >= 0 && ly < 160) {
+        const u8 *row = sPic[layer][ly];
         if (sBoxShift && layer < 2 && ly >= sBoxY0 && ly <= sBoxY1) {
-            lx -= sBoxShift;
-            return (lx >= sBoxX0 && lx <= sBoxX1 && sRowOnField[layer][ly]) ? BgPixel(layer, lx, ly) : -1;
+            if (sRowOnField[layer][ly])
+                PutPart(l, row, sBoxX0, sBoxX1, ox + sBoxShift);
+        } else {
+            PutPart(l, row, 0, (sRowOnField[layer][ly] ? 240 : sPanelLX) - 1, ox);
         }
-        if (lx >= 0 && lx < (sRowOnField[layer][ly] ? 240 : sPanelLX))
-            return BgPixel(layer, lx, ly);
-        return -1;
+        if (layer != 2 && !sRowOnField[layer][ly]) // text written on the panel
+            PutOver(l, panel, MG_PANEL_W, row + sPanelLX);
     }
-    lx = x - TCG_OX;
-    ly = y - TCG_OY;
-    if ((int)layer == sBottomBg && (lx < 0 || lx >= 240 || ly < 0 || ly >= 160)) {
-        if (sPatchP) {
-            int v = sPatch[((ly % sPatchP) + sPatchP) % sPatchP][((lx % sPatchP) + sPatchP) % sPatchP];
-            return v ? v : -1;
+    if (layer == 2) {
+        int py = ly;
+        if (py < 0 || py >= 160)
+            py = sBandY0 + (((py - sBandY0) % 16) + 16) % 16;
+        Put(l, panel, MG_PANEL_W, sPic[2][py] + sPanelLX);
+    }
+}
+
+static void PlainLine(unsigned layer, int y, const Line *l)
+{
+    const int ly = y - TCG_OY;
+    int x;
+    if ((int)layer == sBottomBg) {
+        const u8 *row = sPic[layer][Reflect(ly, 160)];
+        const u8 *patch = sPatchP ? sPatch[((ly % sPatchP) + sPatchP) % sPatchP] : NULL;
+        for (x = l->x0; x < l->x1; x++) {
+            int lx = x - TCG_OX;
+            if (patch != NULL)
+                l->out[x - l->x0] = patch[lx & (sPatchP - 1)]; // 8, 16 or 32
+            else
+                l->out[x - l->x0] = row[Reflect(lx, 240)];
+            if (lx == -1 && ly >= 0 && ly < 160)
+                x += 240; // the picture itself, below
         }
-        return BgPixel(layer, Reflect(lx, 240), Reflect(ly, 160));
     }
-    if ((int)layer == sBottomBg)
-        return BgPixel(layer, lx, ly);
-    if (lx < 0 || lx >= 240 || ly < 0 || ly >= 160)
-        return -1;
-    return BgPixel(layer, lx, ly);
+    if (ly >= 0 && ly < 160)
+        Put(l, TCG_OX, 240, sPic[layer][ly]);
+}
+
+// A line of a background (palette indexes, 0: clear) from x0 to x1 - 1. The Vita's painting threads call it at the same
+// time: it must not change anything.
+static void TcgBgLine(unsigned layer, int y, int x0, int x1, u8 *out)
+{
+    const Line l = { out, x0, x1 };
+    memset(out, 0, (size_t)(x1 - x0));
+    if (!sPicReady[layer])
+        return;
+    if (sGardenLayout)
+        GardenLine(layer, y, &l);
+    else if (sPanelLayout)
+        PanelLine(layer, y, &l);
+    else
+        PlainLine(layer, y, &l);
 }
 
 static int FindFreeSlots(u8 *slot, int count, int rows, int skipLoaded)
@@ -1229,13 +1511,13 @@ static int FindFreeSlots(u8 *slot, int count, int rows, int skipLoaded)
     static u8 used[256];
     int x, y, b, n = 0;
     memset(used, 0, sizeof(used));
+    for (y = 0; y < rows; y++) {
+        u8 row[256];
+        BgRun(3, 0, y, 256, row);
+        for (x = 0; x < 256; x++)
+            used[row[x]] = 1;
+    }
     used[0] = 1;
-    for (y = 0; y < rows; y++)
-        for (x = 0; x < 256; x++) {
-            int v = BgSample(3, x, y);
-            if (v > 0)
-                used[v] = 1;
-        }
     for (b = 0; b < 3; b++) { // 16-colour backgrounds: every palette bank their maps name
         const u8 *vram = (const u8 *)VRAM;
         u16 cnt = IO16(0x08 + b * 2);
@@ -1377,202 +1659,90 @@ static void GardenUpdate(void)
     }
 }
 
-static void ChooseLayout(void)
+// near[y][x]: whether there is something of `what` in the square that reaches `reach` pixels from x, y to every side
+static void NearBy(u8 (*what)[FIELD_W], int reach, u8 (*near)[FIELD_W])
 {
-    int k, best = -1, bestPrio = -1;
-    u16 disp = IO16(0x00);
-    // the garden screen: field on BG3 (256 colours), panel on BG2 scrolled to the right side
-    sGardenLayout = (disp & 0x0C00) == 0x0C00 && (IO16(0x0E) & 0x80) && IO16(0x18) == (u16)(-171);
-    for (k = 0; k < 4; k++) {
-        int prio = IO16(0x08 + k * 2) & 3;
-        if ((disp >> (8 + k)) & 1)
-            if (prio > bestPrio || (prio == bestPrio && k > best)) {
-                best = k;
-                bestPrio = prio;
-            }
-    }
-    sBottomBg = best;
-    if (best >= 0) {
-        // find the repeating patch again when the bottom background changes (checked every half second)
-        u32 key = IO16(0x08 + best * 2) ^ (IO32(0x10 + best * 4) << 3) ^ ((u32)best << 30) ^ ((sFrame / 30) << 20);
-        if (key != sPatchKey) {
-            // the pattern the screen's border strips repeat (menus and text sit further in), by majority vote
-            static const int sSizes[3] = { 8, 16, 32 };
-            static u8 sVote[32][32][4], sVoteN[32][32][4];
-            int si, bestRatio = 0;
-            static u8 sBestPatch[32][32];
-            sPatchKey = key;
-            sPatchP = 0;
-            for (si = 0; si < 3; si++) {
-                int P = sSizes[si], xx, yy, u, v, agree = 0, total = 0;
-                memset(sVoteN, 0, sizeof(sVoteN));
-                for (yy = 0; yy < 160; yy++)
-                    for (xx = 0; xx < 240; xx++) {
-                        int c, k;
-                        if (yy >= P && yy < 160 - P && xx >= P && xx < 240 - P)
-                            continue; // only the border strips
-                        c = BgPixel(best, xx, yy);
-                        if (c < 0)
-                            c = 0;
-                        u = xx % P;
-                        v = yy % P;
-                        for (k = 0; k < 4; k++)
-                            if (sVoteN[v][u][k] && sVote[v][u][k] == c) {
-                                if (sVoteN[v][u][k] < 255)
-                                    sVoteN[v][u][k]++;
-                                break;
-                            }
-                        if (k == 4)
-                            for (k = 0; k < 4; k++)
-                                if (!sVoteN[v][u][k]) {
-                                    sVote[v][u][k] = (u8)c;
-                                    sVoteN[v][u][k] = 1;
-                                    break;
-                                }
-                    }
-                for (v = 0; v < P; v++)
-                    for (u = 0; u < P; u++) {
-                        int k, bestK = 0;
-                        for (k = 1; k < 4; k++)
-                            if (sVoteN[v][u][k] > sVoteN[v][u][bestK])
-                                bestK = k;
-                        sPatch[v][u] = sVote[v][u][bestK];
-                        agree += sVoteN[v][u][bestK];
-                        for (k = 0; k < 4; k++)
-                            total += sVoteN[v][u][k];
-                    }
-                // the size the border agrees with best (menus can cover part of it), if it is a clear pattern
-                if (total && agree * 100 / total > bestRatio && agree * 100 / total >= 65) {
-                    bestRatio = agree * 100 / total;
-                    sPatchP = P;
-                    memcpy(sBestPatch, sPatch, sizeof(sPatch));
-                }
-            }
-            if (sPatchP)
-                memcpy(sPatch, sBestPatch, sizeof(sPatch));
+    static u8 sRow[160][FIELD_W];
+    int x, y, last;
+    for (y = 0; y < 160; y++) { // sideways first, then up and down on the result
+        for (last = -1000, x = 0; x < FIELD_W + reach; x++) {
+            if (x < FIELD_W && what[y][x])
+                last = x;
+            if (x >= reach)
+                sRow[y][x - reach] = last >= x - 2 * reach;
         }
     }
-    sPanelLayout = 0;
-    sTallBg3 = 0;
-    sBoxShift = 0;
-    if (!sGardenLayout && (disp & 0x0C00) == 0x0C00) {
-        // a panel on BG2 at the right, nothing of BG2 in the middle
-        int x, y, lx = -1;
-        for (x = 160; x < 236 && lx < 0; x += 8)
-            if (BgPixel(2, x + 4, 60) > 0 && BgPixel(2, x + 4, 100) > 0)
-                lx = x;
-        if (lx > 0 && BgPixel(2, 96, 60) < 0 && BgPixel(2, 96, 100) < 0) {
-            int r;
-            sPanelLayout = 1;
-            sPanelLX = lx;
-            // a 16-row checker strip in the panel, for its extra height
-            sBandY0 = 0;
-            for (r = 0; r <= 144; r += 8) {
-                int ok = 1, yy;
-                for (yy = r; yy < r + 16 && ok; yy++) {
-                    int a = BgPixel(2, lx + 8, yy), b = BgPixel(2, lx + 16, yy);
-                    if (a <= 0 || b <= 0 || a == b || BgPixel(2, lx + 24, yy) != a)
-                        ok = 0;
-                }
-                if (ok) {
-                    sBandY0 = r;
-                    break;
-                }
-            }
-            sTallBg3 = (IO16(0x0E) >> 14) == 2; // a 256x512 picture, scrolled up and down
-            if (sTallBg3) {
-                sTallH = RING_PIC_H;
-                for (k = 0; sHouseOn && k < HOUSE_COLORS + 15; k++)
-                    if (((u16 *)PLTT)[sHouseSlot[k]] != (k < HOUSE_COLORS ? sHousePal[k] : sCloudPal[k - HOUSE_COLORS])) {
-                        sHouseTaken[sHouseSlot[k]] = 1;
-                        sHouseOn = 0;
-                    }
-                if (!sHouseOn)
-                    HouseFindSlots();
-                if (++sTallFrames == 2 || sTallFrames == 30) // once the picture is in, and again to be sure
-                    FindSkyAndStars();
-                k = ++sVanillaTick % 200; // a blink every few seconds
-                sVanillaFrame = (k >= 189 && k < 195) ? 2 : (k >= 186 && k < 198) ? 1 : 0;
-                for (k = 0; k < 15; k++)
-                    sCloudPal[k] = ((const u16 *)PLTT)[0x100 + CLOUD_PAL * 16 + 1 + k];
-                if (sHouseOn)
-                    for (k = 0; k < HOUSE_COLORS + 15; k++)
-                        ((u16 *)PLTT)[sHouseSlot[k]] = k < HOUSE_COLORS ? sHousePal[k] : sCloudPal[k - HOUSE_COLORS];
-            }
-            for (r = 0; r < 3; r++)
-                for (y = 0; y < 160; y++) {
-                    sRowOnField[r][y] = 0;
-                    if (r < 2 && ((disp >> (8 + r)) & 1))
-                        for (x = 0; x < lx; x += 2)
-                            if (BgPixel(r, x, y) > 0) {
-                                sRowOnField[r][y] = 1;
-                                break;
-                            }
-                }
-            FindCenteredBox(lx, MG_PANEL_SX / 2 - MG_FIELD_OX);
+    for (x = 0; x < FIELD_W; x++)
+        for (last = -1000, y = 0; y < 160 + reach; y++) {
+            if (y < 160 && sRow[y][x])
+                last = y;
+            if (y >= reach)
+                near[y - reach][x] = last >= y - 2 * reach;
         }
-    }
-    if (!sTallBg3)
-        sHouseOn = sStarsReady = sTallFrames = 0;
-    if (sGardenLayout)
-        GardenUpdate();
-    else
-        sGardenOn = 0;
-    if (sPanelLayout && !sTallBg3) {
-        for (k = 0; sCellOn && k < 3; k++)
-            if (((u16 *)PLTT)[sCellSlot[k]] != sCellMint[k]) {
-                sHouseTaken[sCellSlot[k]] = 1;
-                sCellOn = 0;
-            }
-        if (!sCellOn)
-            sCellOn = FindFreeSlots(sCellSlot, 3, 256, 0);
-        for (k = 0; sCellOn && k < 3; k++)
-            ((u16 *)PLTT)[sCellSlot[k]] = sCellMint[k];
-    } else
-        sCellOn = 0;
-    if (sGardenLayout) {
-        int l, y, x;
-        static u8 sWater[160][FIELD_W];
-        const u16 *pal = (const u16 *)PLTT;
+}
+
+// Finds out what every pixel of the garden's field is, and makes the part the GBA doesn't show from that. It is a lot of
+// work, so it is only done when the field or the look of its colours is not the same as the last time.
+static void StudyField(void)
+{
+    enum { WATER = 1, BUSH = 2, DIRT = 4 }; // what a colour can be; only this and the pixels decide the result
+    static u8 sWater[160][FIELD_W], sNear[160][FIELD_W];
+    static u8 sLook[256], sUsed[256];
+    static u32 sSerial;
+    const u16 *pal = (const u16 *)PLTT;
+    u8 look[256];
+    int x, y, k, same = 1;
+
+    if (sSerial != sPicSerial[3] || !sPicReady[3]) {
         for (y = 0; y < 160; y++)
-            for (x = 0; x < FIELD_W; x++) {
-                int v = BgPixel(3, x, y), r, g, b;
-                if (v < 0)
-                    v = 0;
-                sField[y][x] = (u8)v;
-                r = pal[v] & 31;
-                g = (pal[v] >> 5) & 31;
-                b = (pal[v] >> 10) & 31;
-                sWater[y][x] = v && b > g && b > r && b >= 12; // blue: water
+            if (memcmp(sField[y], sPic[3][y], FIELD_W) != 0) {
+                memcpy(sField[y], sPic[3][y], FIELD_W);
+                same = 0;
             }
+        if (sSerial == 0)
+            same = 0;
+        sSerial = sPicSerial[3];
+        if (!same) {
+            memset(sUsed, 0, sizeof(sUsed));
+            for (y = 0; y < 160; y++)
+                for (x = 0; x < FIELD_W; x++)
+                    sUsed[sField[y][x]] = 1;
+        }
+    }
+    for (k = 0; k < 256; k++) {
+        int r = pal[k] & 31, g = (pal[k] >> 5) & 31, b = (pal[k] >> 10) & 31;
+        look[k] = !sUsed[k] ? 0
+                            : ((k && b > g && b > r && b >= 12) ? WATER : 0) // blue
+                | ((g > r * 2 && b >= 8) ? BUSH : 0) // bushes and trees: the bluish greens
+                | ((r >= 12 && b < 8 && g >= 10) ? DIRT : 0);
+    }
+    if (same && memcmp(look, sLook, sizeof(look)) == 0)
+        return;
+    memcpy(sLook, look, sizeof(look));
+
+    for (y = 0; y < 160; y++)
+        for (x = 0; x < FIELD_W; x++) {
+            sWater[y][x] = look[sField[y][x]] & WATER;
+        }
         sGrass0 = sField[GRASS_Y][GRASS_X];
         sGrass1 = sField[GRASS_Y][GRASS_X + 8];
         // the pond: water and its rim (everything near the water except the bushes, which are green)
+        NearBy(sWater, 9, sNear);
         for (y = 0; y < 160; y++)
             for (x = 0; x < FIELD_W; x++) {
-                int dx, dy, nearWater = 0, v = sField[y][x];
-                int g = (pal[v] >> 5) & 31, r = pal[v] & 31, b = (pal[v] >> 10) & 31;
-                for (dy = -9; dy <= 9 && !nearWater; dy++)
-                    for (dx = -9; dx <= 9; dx++) {
-                        int yy = y + dy, xx = x + dx;
-                        if (yy >= 0 && yy < 160 && xx >= 0 && xx < FIELD_W && sWater[yy][xx]) {
-                            nearWater = 1;
-                            break;
-                        }
-                    }
-                // bushes are the bluish greens; the rim's grass-coloured edge pixels go with the pond
-                sPond[y][x] = sWater[y][x] || (nearWater && !(g > r * 2 && b >= 8));
+                // the rim's grass-coloured edge pixels go with the pond
+                sPond[y][x] = sWater[y][x] || (sNear[y][x] && !(look[sField[y][x]] & BUSH));
             }
         for (y = 0; y < 160; y++)
             for (x = 0; x < FIELD_W; x++) {
-                int v = sField[y][x], r = pal[v] & 31, g = (pal[v] >> 5) & 31, b = (pal[v] >> 10) & 31;
+                int v = sField[y][x];
                 if (v == sGrass0 || v == sGrass1 || v == 0)
                     sKind[y][x] = KIND_GRASS;
                 else if (sPond[y][x])
                     sKind[y][x] = KIND_POND;
-                else if (g > r * 2 && b >= 8)
-                    sKind[y][x] = KIND_DECOR; // bushes and trees: the bluish greens
-                else if (r >= 12 && b < 8 && g >= 10)
+                else if (look[v] & BUSH)
+                    sKind[y][x] = KIND_DECOR;
+                else if (look[v] & DIRT)
                     sKind[y][x] = KIND_DIRT;
                 else
                     sKind[y][x] = KIND_DECOR;
@@ -1585,19 +1755,13 @@ static void ChooseLayout(void)
             for (y = 0; y < 160; y++)
                 for (x = 0; x < FIELD_W; x++)
                     sCore[y][x] = sKind[y][x] == KIND_DIRT;
+            NearBy(sCore, 3, sNear);
             for (y = 0; y < 160; y++)
                 for (x = 0; x < FIELD_W; x++) {
-                    int v = sField[y][x], dx, dy, near = 0;
-                    int r = pal[v] & 31, g = (pal[v] >> 5) & 31, b = (pal[v] >> 10) & 31;
-                    if (sCore[y][x] || sKind[y][x] == KIND_POND || v == sGrass0 || v == sGrass1 || (g > r * 2 && b >= 8))
+                    int v = sField[y][x];
+                    if (sCore[y][x] || sKind[y][x] == KIND_POND || v == sGrass0 || v == sGrass1 || (look[v] & BUSH))
                         continue;
-                    for (dy = -3; dy <= 3 && !near; dy++)
-                        for (dx = -3; dx <= 3; dx++)
-                            if (y + dy >= 0 && y + dy < 160 && x + dx >= 0 && x + dx < FIELD_W && sCore[y + dy][x + dx]) {
-                                near = 1;
-                                break;
-                            }
-                    if (near) {
+                    if (sNear[y][x]) {
                         sKind[y][x] = KIND_DIRT;
                         counts[v]++;
                     }
@@ -1668,16 +1832,183 @@ static void ChooseLayout(void)
                 sDecorShift[x] = (cx >= 88 && cx < 144 && cy >= 112) ? 56 : 0;
             }
         }
-        for (l = 0; l < 2; l++)
-            for (y = 0; y < 160; y++) {
-                sRowOnField[l][y] = 0;
-                if ((disp >> (8 + l)) & 1)
-                    for (x = 0; x < PANEL_LX; x += 2)
-                        if (BgPixel(l, x, y) > 0 || BgPixel(l, x + 1, y) > 0) {
-                            sRowOnField[l][y] = 1;
-                            break;
-                        }
+    BuildGrown();
+}
+
+static void ChooseLayout(void)
+{
+    int k, best = -1, bestPrio = -1;
+    u16 disp = IO16(0x00);
+    DecodePictures();
+    // the garden screen: field on BG3 (256 colours), panel on BG2 scrolled to the right side
+    sGardenLayout = (disp & 0x0C00) == 0x0C00 && (IO16(0x0E) & 0x80) && IO16(0x18) == (u16)(-171);
+    for (k = 0; k < 4; k++) {
+        int prio = IO16(0x08 + k * 2) & 3;
+        if ((disp >> (8 + k)) & 1)
+            if (prio > bestPrio || (prio == bestPrio && k > best)) {
+                best = k;
+                bestPrio = prio;
             }
+    }
+    sBottomBg = best;
+    sPanelLayout = 0;
+    sTallBg3 = 0;
+    sBoxShift = 0;
+    if (!sGardenLayout && (disp & 0x0C00) == 0x0C00) {
+        // a panel on BG2 at the right, nothing of BG2 in the middle
+        int x, y, lx = -1;
+        for (x = 160; x < 236 && lx < 0; x += 8)
+            if (BgPixel(2, x + 4, 60) > 0 && BgPixel(2, x + 4, 100) > 0)
+                lx = x;
+        if (lx > 0 && BgPixel(2, 96, 60) < 0 && BgPixel(2, 96, 100) < 0) {
+            int r;
+            sPanelLayout = 1;
+            sPanelLX = lx;
+            // a 16-row checker strip in the panel, for its extra height
+            sBandY0 = 0;
+            for (r = 0; r <= 144; r += 8) {
+                int ok = 1, yy;
+                for (yy = r; yy < r + 16 && ok; yy++) {
+                    int a = BgPixel(2, lx + 8, yy), b = BgPixel(2, lx + 16, yy);
+                    if (a <= 0 || b <= 0 || a == b || BgPixel(2, lx + 24, yy) != a)
+                        ok = 0;
+                }
+                if (ok) {
+                    sBandY0 = r;
+                    break;
+                }
+            }
+            sTallBg3 = (IO16(0x0E) >> 14) == 2; // a 256x512 picture, scrolled up and down
+            if (sTallBg3) {
+                sTallH = RING_PIC_H;
+                for (k = 0; sHouseOn && k < HOUSE_COLORS + 15; k++)
+                    if (((u16 *)PLTT)[sHouseSlot[k]] != (k < HOUSE_COLORS ? sHousePal[k] : sCloudPal[k - HOUSE_COLORS])) {
+                        sHouseTaken[sHouseSlot[k]] = 1;
+                        sHouseOn = 0;
+                    }
+                if (!sHouseOn)
+                    HouseFindSlots();
+                if (++sTallFrames == 2 || sTallFrames == 30) // once the picture is in, and again to be sure
+                    FindSkyAndStars();
+                k = ++sVanillaTick % 200; // a blink every few seconds
+                sVanillaFrame = (k >= 189 && k < 195) ? 2 : (k >= 186 && k < 198) ? 1 : 0;
+                for (k = 0; k < 15; k++)
+                    sCloudPal[k] = ((const u16 *)PLTT)[0x100 + CLOUD_PAL * 16 + 1 + k];
+                if (sHouseOn)
+                    for (k = 0; k < HOUSE_COLORS + 15; k++)
+                        ((u16 *)PLTT)[sHouseSlot[k]] = k < HOUSE_COLORS ? sHousePal[k] : sCloudPal[k - HOUSE_COLORS];
+            }
+            memset(sRowOnField, 0, sizeof(sRowOnField));
+            for (r = 0; r < 2; r++) {
+                static u8 sRows[2][160]; // as they were found in the picture sSerial, left of sLX
+                static u32 sSerial[2];
+                static int sLX[2];
+                if (!sPicReady[r])
+                    continue;
+                if (sSerial[r] != sPicSerial[r] || sLX[r] != lx) {
+                    sSerial[r] = sPicSerial[r];
+                    sLX[r] = lx;
+                    for (y = 0; y < 160; y++) {
+                        for (x = 0; x < lx && !sPic[r][y][x]; x += 2)
+                            ;
+                        sRows[r][y] = x < lx;
+                    }
+                }
+                memcpy(sRowOnField[r], sRows[r], sizeof(sRows[r]));
+            }
+            FindCenteredBox(lx, MG_PANEL_SX / 2 - MG_FIELD_OX);
+        }
+    }
+    if (sGardenLayout || sPanelLayout) {
+        sPatchStale = 1; // not used by these layouts
+    } else if (best >= 0) {
+        // find the repeating patch again when the bottom background changes (checked every half second)
+        u32 key = IO16(0x08 + best * 2) ^ (IO32(0x10 + best * 4) << 3) ^ ((u32)best << 30) ^ ((sFrame / 30) << 20);
+        if (key != sPatchKey || sPatchStale) {
+            // the pattern the screen's border strips repeat (menus and text sit further in), by majority vote
+            static const int sSizes[3] = { 8, 16, 32 };
+            static u8 sVote[32][32][4], sVoteN[32][32][4];
+            int si, bestRatio = 0;
+            static u8 sBestPatch[32][32];
+            sPatchKey = key;
+            sPatchStale = 0;
+            sPatchP = 0;
+            for (si = 0; si < 3; si++) {
+                int P = sSizes[si], xx, yy, u, v, agree = 0, total = 0;
+                memset(sVoteN, 0, sizeof(sVoteN));
+                for (yy = 0; yy < 160; yy++)
+                    for (xx = 0; xx < 240; xx++) {
+                        int c, k;
+                        if (yy >= P && yy < 160 - P && xx >= P && xx < 240 - P)
+                            continue; // only the border strips
+                        c = BgPixel(best, xx, yy);
+                        if (c < 0)
+                            c = 0;
+                        u = xx % P;
+                        v = yy % P;
+                        for (k = 0; k < 4; k++)
+                            if (sVoteN[v][u][k] && sVote[v][u][k] == c) {
+                                if (sVoteN[v][u][k] < 255)
+                                    sVoteN[v][u][k]++;
+                                break;
+                            }
+                        if (k == 4)
+                            for (k = 0; k < 4; k++)
+                                if (!sVoteN[v][u][k]) {
+                                    sVote[v][u][k] = (u8)c;
+                                    sVoteN[v][u][k] = 1;
+                                    break;
+                                }
+                    }
+                for (v = 0; v < P; v++)
+                    for (u = 0; u < P; u++) {
+                        int k, bestK = 0;
+                        for (k = 1; k < 4; k++)
+                            if (sVoteN[v][u][k] > sVoteN[v][u][bestK])
+                                bestK = k;
+                        sPatch[v][u] = sVote[v][u][bestK];
+                        agree += sVoteN[v][u][bestK];
+                        for (k = 0; k < 4; k++)
+                            total += sVoteN[v][u][k];
+                    }
+                // the size the border agrees with best (menus can cover part of it), if it is a clear pattern
+                if (total && agree * 100 / total > bestRatio && agree * 100 / total >= 65) {
+                    bestRatio = agree * 100 / total;
+                    sPatchP = P;
+                    memcpy(sBestPatch, sPatch, sizeof(sPatch));
+                }
+            }
+            if (sPatchP)
+                memcpy(sPatch, sBestPatch, sizeof(sPatch));
+        }
+    }
+    if (!sTallBg3)
+        sHouseOn = sStarsReady = sTallFrames = 0;
+    if (sGardenLayout)
+        GardenUpdate();
+    else
+        sGardenOn = 0;
+    if (sPanelLayout && !sTallBg3) {
+        for (k = 0; sCellOn && k < 3; k++)
+            if (((u16 *)PLTT)[sCellSlot[k]] != sCellMint[k]) {
+                sHouseTaken[sCellSlot[k]] = 1;
+                sCellOn = 0;
+            }
+        if (!sCellOn)
+            sCellOn = FindFreeSlots(sCellSlot, 3, 256, 0);
+        for (k = 0; sCellOn && k < 3; k++)
+            ((u16 *)PLTT)[sCellSlot[k]] = sCellMint[k];
+    } else
+        sCellOn = 0;
+    if (sGardenLayout) {
+        int l, y;
+        StudyField();
+        for (l = 0; l < 2; l++) {
+            if (sPicReady[l])
+                FindRowEnds(l, PANEL_LX);
+            for (y = 0; y < 160; y++)
+                sRowOnField[l][y] = sPicReady[l] && sRowFirst[l][y] >= 0;
+        }
         FindSpeechBubble();
         if (!sBubShift)
             FindCenteredBox(PANEL_LX, PANEL_SX / 2);
@@ -1688,17 +2019,18 @@ static void ChooseLayout(void)
 static void FindCenteredBox(int right, int centre)
 {
     int x, y, l, n = 0, x0 = 999, x1 = -1, y0 = 999, y1 = -1;
-    for (l = 0; l < 2; l++)
+    for (l = 0; l < 2; l++) {
+        if (sPicReady[l])
+            FindRowEnds(l, right);
         for (y = 0; y < 160; y++)
-            if (sRowOnField[l][y])
-                for (x = 0; x < right; x++)
-                    if (BgPixel(l, x, y) > 0) {
-                        if (x < x0) x0 = x;
-                        if (x > x1) x1 = x;
-                        if (y < y0) y0 = y;
-                        if (y > y1) y1 = y;
-                        sBoxPrio = IO16(0x08 + l * 2) & 3;
-                    }
+            if (sRowOnField[l][y]) {
+                if (sRowFirst[l][y] < x0) x0 = sRowFirst[l][y];
+                if (sRowLast[l][y] > x1) x1 = sRowLast[l][y];
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+                sBoxPrio = IO16(0x08 + l * 2) & 3;
+            }
+    }
     // the box may run on over the panel's place: follow its middle row to its right end
     y = (y0 + y1) / 2;
     while (x1 >= 0 && x1 < 239 && (BgPixel(0, x1 + 1, y) > 0 || BgPixel(1, x1 + 1, y) > 0))
@@ -1726,14 +2058,12 @@ static void FindSpeechBubble(void)
     chao = (s16)tcg_rd16((u32)t + 0xA);
     for (l = 0; l < 2; l++)
         for (y = 0; y < 160; y++)
-            if (sRowOnField[l][y])
-                for (x = 0; x < PANEL_LX; x++)
-                    if (BgPixel(l, x, y) > 0) {
-                        if (x < x0) x0 = x;
-                        if (x > x1) x1 = x;
-                        if (y < y0) y0 = y;
-                        if (y > y1) y1 = y;
-                    }
+            if (sRowOnField[l][y]) {
+                if (sRowFirst[l][y] < x0) x0 = sRowFirst[l][y];
+                if (sRowLast[l][y] > x1) x1 = sRowLast[l][y];
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
     if (x1 < 0 || x1 - x0 > 200)
         return;
     for (x = x0; x <= x1; x++) // the tail: the few pixels of the bottom row, under a much wider box
@@ -1885,7 +2215,7 @@ static void TcgFrame(void)
     int ch;
     sFrame++;
     SyncToPort();
-    gPortWideScreen = 1; // laid out over the whole wide screen (see TcgBgPix)
+    gPortWideScreen = 1; // laid out over the whole wide screen (see TcgBgLine)
     VBlankIntrWait();
     sPolls = 0;
     sVcount = 160;
@@ -1935,7 +2265,8 @@ void Tcg_Run(u32 score, u32 language, u32 seed)
         (&REG_DMA0CNT_H)[k * 6] = 0;
     REG_DISPSTAT &= ~DISPSTAT_VBLANK_INTR;
 
-    gPortTcgBgPix = TcgBgPix;
+    MakeTwoPix();
+    gPortTcgBgLine = TcgBgLine;
     if (setjmp(sExit) == 0) {
         BuildTerrain();
         gTcgUnwind = 0;
@@ -1948,7 +2279,7 @@ void Tcg_Run(u32 score, u32 language, u32 seed)
         if (gTcgUnwind)
             Fail("returned to an unknown caller", gTcgUnwind);
     }
-    gPortTcgBgPix = NULL;
+    gPortTcgBgLine = NULL;
     // The garden fades out to white. Leave the screen white for the game's restart, not the garden's
     // pictures read as the game's own.
     memset((void *)VRAM, 0, VRAM_SIZE);

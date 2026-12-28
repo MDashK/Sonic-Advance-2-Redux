@@ -61,6 +61,15 @@ else ifeq ($(PLATFORM),sdl_psp)
   PREFIX    := psp-
 else ifeq ($(PLATFORM),ps2)
   PREFIX := mips64r5900el-ps2-elf-
+# PS Vita (VitaSDK)
+else ifeq ($(PLATFORM),sdl_vita)
+  VITASDK   ?= /usr/local/vitasdk
+  export VITASDK
+  export PATH := $(VITASDK)/bin:$(PATH)
+  PREFIX    := arm-vita-eabi-
+  VITA_TITLE_ID := SA2R00001
+  VITA_VERSION  := 01.00
+  VITA_DIR      := vita
 else
 # Native
   ifneq ($(PLATFORM),sdl)
@@ -138,6 +147,10 @@ else ifeq ($(PLATFORM),ps2)
 ROM      := $(BUILD_NAME).$(PLATFORM).iso
 ELF      := $(ROM:.iso=.elf)
 MAP      := $(ROM:.iso=.map)
+else ifeq ($(PLATFORM),sdl_vita)
+ROM      := $(BUILD_NAME)_redux.vpk
+ELF      := $(BUILD_NAME).sdl_vita.elf
+MAP      := $(BUILD_NAME).sdl_vita.map
 else
 ROM      := $(BUILD_NAME).$(PLATFORM).exe
 ELF      := $(ROM:.exe=.elf)
@@ -184,6 +197,9 @@ else ifeq ($(PLATFORM),sdl)
 C_SRCS_IN := $(shell find $(C_SUBDIR) -name "*.c" $(C_SRC_IGNORE_PATHS) -not -path "*/platform/win32/*" -not -path "*/platform/ps2/*")
 else ifeq ($(PLATFORM),sdl_psp)
 C_SRCS_IN := $(shell find $(C_SUBDIR) -name "*.c" $(C_SRC_IGNORE_PATHS) -not -path "*/platform/win32/*" -not -path "*/platform/ps2/*")
+else ifeq ($(PLATFORM),sdl_vita)
+# port_net.c (online play) and the PC test harness are left out: vita.c has empty stand-ins for the network calls
+C_SRCS_IN := $(shell find $(C_SUBDIR) -name "*.c" $(C_SRC_IGNORE_PATHS) -not -path "*/platform/win32/*" -not -path "*/platform/ps2/*" -not -name "port_net.c" -not -name "test_harness.c")
 else ifeq ($(PLATFORM),ps2)
 C_SRCS_IN := $(shell find $(C_SUBDIR) -name "*.c" $(C_SRC_IGNORE_PATHS) -not -path "*/platform/win32/*" -not -path "*/platform/pret_sdl/*")
 else ifeq ($(PLATFORM),sdl_win32)
@@ -278,6 +294,10 @@ else
 	else ifeq ($(PLATFORM),sdl_psp)
 		CC1FLAGS += -G0
 		CPPFLAGS += -D PLATFORM_GBA=0 -D PLATFORM_SDL=1 -D PLATFORM_WIN32=0 -D SDL_MAIN_HANDLED -I$(PSPDEV)/psp/include/SDL2 -I$(PSPDEV)/psp/include -I$(PSPSDK)/include -D_PSP_FW_VERSION=600
+	else ifeq ($(PLATFORM),sdl_vita)
+		# the decompiled code relies on wrapping arithmetic and on type punning; gnu17 because GCC 15 defaults to C23
+		CC1FLAGS += -fsigned-char -fno-strict-aliasing -fwrapv -Wno-psabi
+		CPPFLAGS += -D PLATFORM_GBA=0 -D PLATFORM_SDL=1 -D PLATFORM_WIN32=0 -I$(VITASDK)/arm-vita-eabi/include/SDL2
 	else ifeq ($(PLATFORM),ps2)
 		CC1FLAGS += -G0 -Wno-parentheses-equality -Wno-unused-value -ffast-math
 		CPPFLAGS += -D PLATFORM_GBA=0 -D PLATFORM_SDL=0 -D PLATFORM_WIN32=0 -D_EE -D__PS2__ -I$(PS2SDK)/common/include -I$(PS2SDK)/ee/include -I$(PS2DEV)/gsKit/include -I$(PS2SDK)/ports/include
@@ -307,6 +327,8 @@ else
     CC1FLAGS += -O3 -funroll-loops -fomit-frame-pointer
   else ifeq ($(PLATFORM),ps2)
     CC1FLAGS += -O3 -fomit-frame-pointer
+  else ifeq ($(PLATFORM),sdl_vita)
+    CC1FLAGS += -O2 -fomit-frame-pointer
   else
     CC1FLAGS += -O2
   endif
@@ -351,6 +373,13 @@ else
   else ifeq ($(PLATFORM), ps2)
     ASFLAGS  += -msingle-float
   endif
+  ifeq ($(PLATFORM), sdl_vita)
+    # after CXXFLAGS was set: the renderer keeps -std=c++11
+    CC1FLAGS += -std=gnu17
+    CPP      := $(CPP) -std=gnu17
+    # the software renderer is the hot spot
+    CXXFLAGS := $(patsubst -O2,-O3,$(CXXFLAGS))
+  endif
   # Allow file input through stdin on modern gcc/g++ and set it to "compile only"
   CC1FLAGS += -x c -S
   CXXFLAGS += -x c++ -S
@@ -380,6 +409,10 @@ else ifeq ($(PLATFORM),sdl)
     LIBS := $(shell sdl2-config --cflags --libs) $(LIBABGSYSCALL_LIBS) -lm
 else ifeq ($(PLATFORM),sdl_psp)
     LIBS := -L$(PSPDEV)/psp/lib $(LIBABGSYSCALL_LIBS) -L$(PSPSDK)/lib -lSDL2 -lm -lGL -lpspvram -lpspaudio -lpspvfpu -lpspdisplay -lpspgu -lpspge -lpsphprm -lpspctrl -lpsppower -lpspdebug -lpspnet -lpspnet_apctl -Wl,-zmax-page-size=128
+else ifeq ($(PLATFORM),sdl_vita)
+    # __sce_headroom: always leave room behind the code for the module information vita-elf-create adds
+    # romdata.ld: the constant data where the game can fill it in, for the version without ROM data (vita/norom.sh)
+    LIBS := -Wl,-T,$(ROOT_DIR)/$(VITA_DIR)/romdata.ld -Wl,--defsym=__sce_headroom=0x2000 -Wl,-q -Wl,-z,nocopyreloc $(LIBABGSYSCALL_LIBS) -lSDL2 -lSceGxm_stub -lSceDisplay_stub -lSceCtrl_stub -lSceAppMgr_stub -lSceAppUtil_stub -lSceAudio_stub -lSceAudioIn_stub -lSceSysmodule_stub -lSceIofilemgr_stub -lSceCommonDialog_stub -lSceTouch_stub -lSceHid_stub -lSceMotion_stub -lScePower_stub -lSceProcessmgr_stub -lm
 else ifeq ($(PLATFORM),ps2)
     LIBS := -T$(PS2SDK)/ee/startup/linkfile $(LIBABGSYSCALL_LIBS) -L$(PS2SDK)/common/lib -L$(PS2SDK)/ee/lib -L$(PS2DEV)/gsKit/lib -L$(PS2SDK)/ports/lib -lgskit -ldmakit -lps2_drivers -lmc -lpatches -Wl,-zmax-page-size=128
 else ifeq ($(PLATFORM),sdl_win32)
@@ -480,7 +513,7 @@ tidy:
 	$(RM) -r build/*
 	$(RM) SDL2.dll
 	$(RM) $(BUILD_NAME)*.exe $(BUILD_NAME)*.elf $(BUILD_NAME)*.map $(BUILD_NAME)*.sdl $(BUILD_NAME)*.gba $(BUILD_NAME)*.iso
-	$(RM) EBOOT.PBP PARAM.SFO
+	$(RM) EBOOT.PBP PARAM.SFO $(BUILD_NAME)*.vpk
 
 usa_beta: ; @"$(MAKE)" GAME_REGION=USA GAME_VARIANT=BETA
 
@@ -495,6 +528,8 @@ sdl: ; @"$(MAKE)" PLATFORM=sdl
 sdl_psp: ; @"$(MAKE)" PLATFORM=sdl_psp
 
 ps2: ; @"$(MAKE)" PLATFORM=ps2
+
+sdl_vita: ; @"$(MAKE)" PLATFORM=sdl_vita
 
 tas_sdl: ; @"$(MAKE)" sdl TAS_TESTING=1
 
@@ -558,6 +593,9 @@ $(ELF): $(OBJS)
 else
 $(ELF): $(OBJS) | libagbsyscall
 endif
+ifeq ($(PLATFORM),sdl_vita)
+$(ELF): $(VITA_DIR)/romdata.ld
+endif
 ifeq ($(PLATFORM),gba)
 	@echo "$(LD) -T $(LDSCRIPT) $(MAP_FLAG) $(MAP) <objects> <lib> -o $@"
 	@$(CPP) -P $(CPPFLAGS) $(LDSCRIPT) > $(OBJ_DIR)/$(LDSCRIPT)
@@ -584,6 +622,14 @@ else ifeq ($(PLATFORM),sdl_psp)
 	@psp-strip $< -o $(BUILD_NAME).psp_strip.elf
 	@pack-pbp $@ PARAM.SFO NULL NULL NULL NULL NULL $(BUILD_NAME).psp_strip.elf NULL
 	@-rm -f $(BUILD_NAME).psp_strip.elf
+else ifeq ($(PLATFORM),sdl_vita)
+	@echo Creating $(ROM) from $(ELF)
+	@$(PREFIX)strip -g $(ELF) -o $(OBJ_DIR)/stripped.elf
+	@vita-elf-create $(OBJ_DIR)/stripped.elf $(OBJ_DIR)/eboot.velf
+	@vita-make-fself -c -s $(OBJ_DIR)/eboot.velf $(OBJ_DIR)/eboot.bin
+	@vita-mksfoex -s TITLE_ID=$(VITA_TITLE_ID) -s APP_VER=$(VITA_VERSION) "Sonic Advance 2 Redux" $(OBJ_DIR)/param.sfo
+	@vita-pack-vpk -s $(OBJ_DIR)/param.sfo -b $(OBJ_DIR)/eboot.bin \
+		$(foreach f,$(shell cd $(VITA_DIR) && find sce_sys -type f),-a $(VITA_DIR)/$(f)=$(f)) $@
 else ifeq ($(PLATFORM),ps2)
 	@echo Creating $(ROM) from $(ELF)
 	@mkdir -p $(OBJ_DIR)/iso
@@ -612,6 +658,9 @@ $(C_BUILDDIR)/%.o: $(C_SUBDIR)/%.cc
 	@echo "$(CXX) <flags> -o $@ $<"
 	@$(shell mkdir -p $(shell dirname '$(C_BUILDDIR)/$*.o'))
 	@$(CXX) $(CXXFLAGS) -o $(C_BUILDDIR)/$*.s $<
+ifeq ($(PLATFORM),sdl_vita)
+	@if grep -q '\.weak' $(C_BUILDDIR)/$*.s; then echo "$<: functions shared between the painting threads:"; grep '\.weak' $(C_BUILDDIR)/$*.s; exit 1; fi
+endif
 	@$(AS) $(ASFLAGS) $(C_BUILDDIR)/$*.s -o $@
 	@rm -f $(C_BUILDDIR)/$*.s
 

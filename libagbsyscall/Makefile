@@ -47,6 +47,10 @@ else ifeq ($(PLATFORM),sdl_psp)
   PREFIX    := psp-
 else ifeq ($(PLATFORM),ps2)
   PREFIX := mips64r5900el-ps2-elf-
+else ifeq ($(PLATFORM),sdl_vita)
+  VITASDK   ?= /usr/local/vitasdk
+  export PATH := $(VITASDK)/bin:$(PATH)
+  PREFIX    := arm-vita-eabi-
 else ifneq ($(PLATFORM),sdl)
    $(error Unknown CPU architecture $(CPU_ARCH))
 endif # (PLATFORM == gba)
@@ -81,6 +85,11 @@ ifneq ($(PLATFORM),gba)
     CC1       := $(PREFIX)gcc
     CC1FLAGS  := -Wall -x c -S
     LD        := $(PREFIX)ld
+
+    ifeq ($(PLATFORM),sdl_vita)
+        CC1FLAGS += -std=gnu17 -fsigned-char -fno-strict-aliasing -fwrapv
+        CPP      += -std=gnu17
+    endif
 
     ifeq ($(DEBUG),1)
         CC1FLAGS += -g -O0

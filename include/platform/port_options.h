@@ -11,6 +11,13 @@
 #define PORT_HAS_OPTIONS 0
 #endif
 
+// Online play (port_net.c). Without it the title screen goes straight to the single player menu.
+#if PORT_HAS_OPTIONS && defined(__vita__)
+#define PORT_HAS_ONLINE 0
+#else
+#define PORT_HAS_ONLINE 1
+#endif
+
 // The SONIC.EXE fight (the Boss Rush easter egg). 0: locked out completely, with no Boss Rush
 // button, no debug option and no way to start it
 #define PORT_SONIC_EXE 0

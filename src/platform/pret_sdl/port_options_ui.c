@@ -26,6 +26,7 @@ typedef struct {
 
 #define OP_MAX_ROWS 12
 #define OP_MAX_TABS 8
+#define OP_MAX_HELP 128
 
 typedef struct {
     char label[40];
@@ -33,14 +34,16 @@ typedef struct {
     u8 hasValue, arrows, capture, captureOn;
 } OpRow;
 
-static struct {
+typedef struct {
     u8 asked, keepPopups;
     u8 ntabs, curTab, nrows;
     s8 cursor;
     char tabs[OP_MAX_TABS][16];
     OpRow rows[OP_MAX_ROWS];
-    char help[128];
-} sOp;
+    char help[OP_MAX_HELP];
+} OpPage;
+
+static OpPage sOp;
 
 static u8 sLv[32]; // 8-bit value of each 5-bit level, as the art uses them
 
@@ -106,12 +109,43 @@ static void Tag(u16 *dst, int x, int y, int w, u16 c)
         FillRow(dst, x + (11 - j) * 3 / 12, y + j, w, c);
 }
 
+// The level each 5-bit level becomes when an ink is mixed into it, for every blend level and channel. Worked out once per
+// ink: doing it for every pixel of every letter takes several frames' worth of time on the PS Vita.
+typedef struct {
+    const double *ramp;
+    u8 ink[3];
+    u8 to[4][3][32];
+} InkMix;
+
+static const InkMix *GetInkMix(const double *ramp, const u8 *ink)
+{
+    static InkMix sMix[12];
+    static int used, next;
+    InkMix *m;
+    int i, l, ch, k;
+    for (i = 0; i < used; i++)
+        if (sMix[i].ramp == ramp && !memcmp(sMix[i].ink, ink, 3))
+            return &sMix[i];
+    m = &sMix[next];
+    next = (next + 1) % (int)(sizeof(sMix) / sizeof(sMix[0]));
+    if (used < (int)(sizeof(sMix) / sizeof(sMix[0])))
+        used++;
+    m->ramp = ramp;
+    memcpy(m->ink, ink, 3);
+    for (l = 1; l < 4; l++)
+        for (ch = 0; ch < 3; ch++)
+            for (k = 0; k < 32; k++)
+                m->to[l][ch][k] = (u8)Snap(sLv[k] * (1 - ramp[l]) + ink[ch] * ramp[l]);
+    return m;
+}
+
 static int TextW(double pitch, const char *s) { return (int)rint(strlen(s) * pitch); }
 
 // glyph i at round(x + i * pitch + off); every glyph pixel mixes the ink into what is there
 static void Text(u16 *dst, const OpGlyph *glyphs, int count, double pitch, const double *ramp, const u8 *ink, int x, int y,
                  const char *s)
 {
+    const InkMix *mix = GetInkMix(ramp, ink);
     int i, k, gi, gj;
     for (i = 0; s[i]; i++) {
         int ch = s[i];
@@ -136,17 +170,11 @@ static void Text(u16 *dst, const OpGlyph *glyphs, int count, double pitch, const
             for (gi = 0; gi < g->w; gi++) {
                 int X = gx + gi, l = g->lv[gj * g->w + gi];
                 u16 *p, c;
-                double q;
-                int r, gg, b;
                 if (!l || X < 0 || X >= DISPLAY_WIDTH)
                     continue;
-                q = ramp[l];
                 p = &dst[Y * DISPLAY_WIDTH + X];
                 c = *p;
-                r = Snap(sLv[c & 31] * (1 - q) + ink[0] * q);
-                gg = Snap(sLv[(c >> 5) & 31] * (1 - q) + ink[1] * q);
-                b = Snap(sLv[(c >> 10) & 31] * (1 - q) + ink[2] * q);
-                *p = r | (gg << 5) | (b << 10);
+                *p = mix->to[l][0][c & 31] | (mix->to[l][1][(c >> 5) & 31] << 5) | (mix->to[l][2][(c >> 10) & 31] << 10);
             }
         }
     }
@@ -191,7 +219,7 @@ static int SplitHelp(const char *s, char out[3][64])
         }                                                                                                              \
     } while (0)
     for (k = 1; k < nw; k++) {
-        char a[64], b[64];
+        char a[OP_MAX_HELP], b[OP_MAX_HELP]; // a part can be nearly the whole text
         int m;
         SPAN(0, k, a);
         SPAN(k, nw, b);
@@ -210,7 +238,7 @@ static int SplitHelp(const char *s, char out[3][64])
     }
     for (k = 1; k < nw; k++)
         for (l = k + 1; l < nw; l++) {
-            char a[64], b[64], c[64];
+            char a[OP_MAX_HELP], b[OP_MAX_HELP], c[OP_MAX_HELP];
             int m;
             SPAN(0, k, a);
             SPAN(k, l, b);
@@ -278,9 +306,7 @@ void Port_OpUiEnd(int cursor, const char *help, int keepPopups)
 
 int Port_OpUiActive(void) { return sOp.asked; }
 
-static u16 sGba[DISPLAY_WIDTH * DISPLAY_HEIGHT];
-
-void Port_OpUiCompose(u16 *f)
+static void DrawPage(u16 *f)
 {
     static const u8 inkTabSel[3] = OP_INK_TAB_SEL, inkTabUnsel[3] = OP_INK_TAB_UNSEL;
     static const u8 inkLabSel[3] = OP_INK_LABEL_SEL, inkLabUnsel[3] = OP_INK_LABEL_UNSEL;
@@ -289,14 +315,9 @@ void Port_OpUiCompose(u16 *f)
     static const u8 colTab[3] = OP_TAB_COL, colTabCur[3] = OP_TAB_CUR_COL;
     static const u8 colRow[3] = OP_ROW_COL, colSel[3] = OP_ROW_SEL_COL, colTag[3] = OP_ROW_TAG_COL;
     static const u8 white[3] = { 255, 255, 255 };
-    char lines[3][64];
-    int i, n, pitch, tagw = 0, nl;
-    if (!sOp.asked)
-        return;
-    sOp.asked = 0;
-    InitLevels();
-    if (sOp.keepPopups)
-        memcpy(sGba, f, sizeof(sGba));
+    static char lines[3][64], split[OP_MAX_HELP]; // the help text in lines, and the text they were made from
+    static int nl;
+    int i, n, pitch, tagw = 0;
 
     Piece(f, &sOp_bg_options, 0, 0);
     // tab column
@@ -357,7 +378,10 @@ void Port_OpUiCompose(u16 *f)
     }
 
     // help box
-    nl = SplitHelp(sOp.help, lines);
+    if (nl == 0 || strcmp(split, sOp.help) != 0) {
+        strcpy(split, sOp.help);
+        nl = SplitHelp(split, lines);
+    }
     {
         const OpPiece *box = nl == 3 ? &sOp_help_box3 : &sOp_help_box12;
         int bx = nl == 3 ? OP_HELP_BOX3_X : OP_HELP_BOX12_X, by = nl == 3 ? OP_HELP_BOX3_Y : OP_HELP_BOX12_Y;
@@ -366,6 +390,28 @@ void Port_OpUiCompose(u16 *f)
         for (i = 0; i < nl; i++)
             CAP_TEXT(f, inkHelp, bx + (bw - TextW(OP_PITCH_CAPTION, lines[i])) / 2, by + (bh - nl * 15) / 2 + i * 15 - 1, lines[i]);
     }
+
+}
+
+static u16 sGba[DISPLAY_WIDTH * DISPLAY_HEIGHT];
+
+void Port_OpUiCompose(u16 *f)
+{
+    static u16 sPage[DISPLAY_WIDTH * DISPLAY_HEIGHT]; // the page is opaque and mostly stays the same: drawn when it changes
+    static OpPage sDrawn;
+    static u8 sHavePage;
+    if (!sOp.asked)
+        return;
+    sOp.asked = 0;
+    InitLevels();
+    if (sOp.keepPopups)
+        memcpy(sGba, f, sizeof(sGba));
+    if (!sHavePage || memcmp(&sDrawn, &sOp, sizeof(sOp)) != 0) {
+        DrawPage(sPage);
+        sDrawn = sOp;
+        sHavePage = 1;
+    }
+    memcpy(f, sPage, sizeof(sPage));
 
     // the screen fades of the game's own page darken everything drawn here the same way
     {

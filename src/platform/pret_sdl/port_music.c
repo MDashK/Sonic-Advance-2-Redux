@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __vita__
+#include "platform/port_vita.h"
+#endif
+
 int stb_vorbis_decode_filename(const char *filename, int *channels, int *sample_rate, short **output);
 
 typedef struct {
@@ -20,7 +24,11 @@ static int sGain = 256; // 8.8 fixed point, set at load so that the loudness mat
 
 static int LoadOne(Track *t, const char *name)
 {
+#ifdef __vita__
+    static const char *const dirs[] = { VITA_DATA_DIR "addon music/", VITA_DATA_DIR };
+#else
     static const char *const dirs[] = { "addon music/", "../addon music/", "", "../" };
+#endif
     unsigned i;
     for (i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
         char path[256];
